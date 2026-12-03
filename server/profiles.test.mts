@@ -132,7 +132,13 @@ test("profile CLI and managed gateways isolate settings, bots, rooms, Vault, T3 
 
     assert.equal((await http(personalUrl + "/api/settings", "PUT", { beta: { profiles: true } })).status, 200);
     await waitFor(async () => (await http(workUrl + "/api/health")).status === 200, "Work didn't start when the beta switch went on");
-    assert.deepEqual((await http(personalUrl + "/api/profiles")).body, { current: "personal", entries });
+    const personalProfiles = (await http(personalUrl + "/api/profiles")).body;
+    assert.equal(personalProfiles.current, "personal");
+    assert.equal(typeof personalProfiles.managedT3Available, "boolean");
+    assert.deepEqual(personalProfiles.entries.map((p: { id: string; t3Url?: string }) => ({ id: p.id, t3Url: p.t3Url })), [
+      { id: "personal", t3Url: undefined },
+      { id: "work", t3Url: `http://127.0.0.1:${t3Work.port}` },
+    ]);
     assert.deepEqual((await http(workUrl + "/api/profiles")).body, { current: "work", entries });
     assert.equal((await http(personalUrl + "/api/profiles", "GET", undefined, { "x-forwarded-for": "192.0.2.2" })).body, null);
     assert.equal((await http(`http://127.0.0.1:${work.port}/api/profiles`)).status, 403);
@@ -322,6 +328,145 @@ test("profile CLI and managed gateways isolate settings, bots, rooms, Vault, T3 
     assert.equal((await http(workUrl + "/t3/api/auth/session", "GET", undefined, workHeaders)).body.authenticated, true);
     assert.ok(seenByOthers.length > 0, "the other environments saw no credentialed requests");
     assert.ok(!seenByOthers.some(value => value.includes(PERSONAL_TOKEN)), "Personal's T3 token reached another profile's T3 Code");
+
+    // P0: Mutual t3SecretsDir overlap guard across additional profiles (cannot overlap Lab's secrets dir).
+    const overlapExtra = await http(personalUrl + "/api/profiles", "POST", {
+      name: "Overlap",
+      t3Url: `http://127.0.0.1:${t3Lab.port}`,
+      token: "fixture-only",
+      t3SecretsDir: path.join(labSecretsDir, "nested"),
+    }, { origin: personalUrl });
+    assert.equal(overlapExtra.status, 400);
+    assert.match(overlapExtra.body.error, /overlap/i);
+
+    // P0: Edit connection settings (port, t3SecretsDir) + manual restart + permanent DELETE for archived profile.
+    const nextLabPortReserve = await reservePort();
+    await nextLabPortReserve.close();
+    const newLabSecretsDir = path.join(root, "lab-secrets-2");
+    const editedLab = await http(personalUrl + "/api/profiles/lab", "PATCH", {
+      port: nextLabPortReserve.port,
+      t3SecretsDir: newLabSecretsDir,
+    }, { origin: personalUrl });
+    assert.equal(editedLab.status, 200);
+    const updatedLabEntry = editedLab.body.entries.find((p: { id: string }) => p.id === "lab");
+    assert.equal(updatedLabEntry.port, nextLabPortReserve.port);
+    assert.equal(updatedLabEntry.t3SecretsDir, newLabSecretsDir);
+    await waitFor(async () => (await http(updatedLabEntry.url + "/api/health")).status === 200, "Lab did not restart on new port");
+
+    const restartedLab = await http(personalUrl + "/api/profiles/lab/restart", "POST", {}, { origin: personalUrl });
+    assert.equal(restartedLab.status, 200);
+    await waitFor(async () => (await http(updatedLabEntry.url + "/api/health")).status === 200, "Lab did not come back after manual restart");
+
+    // Non-archived profile cannot be deleted.
+    assert.equal((await http(personalUrl + "/api/profiles/lab", "DELETE", undefined, { origin: personalUrl })).status, 400);
+    // Archive then permanently delete.
+    assert.equal((await http(personalUrl + "/api/profiles/lab", "PATCH", { archived: true }, { origin: personalUrl })).status, 200);
+    await waitFor(async () => !(await http(updatedLabEntry.url + "/api/health").catch(() => null)), "Archived Lab stayed open");
+    const deletedLab = await http(personalUrl + "/api/profiles/lab", "DELETE", undefined, { origin: personalUrl });
+    assert.equal(deletedLab.status, 200);
+    assert.equal(deletedLab.body.entries.some((p: { id: string }) => p.id === "lab"), false);
+    assert.equal(existsSync(path.join(root, "profiles", "lab")), false);
+
+    // P2: Export / import backup bundle over HTTP.
+    const exportRes = await new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+      const target = new URL(personalUrl + "/api/profiles/work/export");
+      const req = request({ hostname: "127.0.0.1", port: target.port, path: target.pathname, method: "GET", headers: { host: target.host } }, res => {
+        const chunks: Buffer[] = [];
+        res.on("data", c => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode!, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(exportRes.status, 200);
+    assert.ok(exportRes.body.length > 20);
+    const importRes = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const target = new URL(personalUrl + "/api/profiles/work/import");
+      const req = request({
+        hostname: "127.0.0.1", port: target.port, path: target.pathname, method: "POST",
+        headers: { host: target.host, origin: personalUrl, "content-type": "application/gzip" },
+      }, res => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", c => { data += c; });
+        res.on("end", () => resolve({ status: res.statusCode!, body: JSON.parse(data) }));
+      });
+      req.on("error", reject);
+      req.end(exportRes.body);
+    });
+    assert.equal(importRes.status, 200);
+    assert.equal(importRes.body.ok, true);
+    assert.ok(Array.isArray(importRes.body.restored));
+    await waitFor(async () => (await http(workUrl + "/api/health")).status === 200, "Work did not reload after import");
+
+    // P2: Opt-in allowTailscale on secondary profile (unlocks Tailscale access flag while keeping Cloudflare 403).
+    assert.equal((await http(workUrl + "/api/access", "GET", undefined, workHeaders)).body.tailscaleAllowed, false);
+    assert.equal((await http(personalUrl + "/api/profiles/work", "PATCH", { allowTailscale: true }, { origin: personalUrl })).status, 200);
+    await waitFor(async () => (await http(workUrl + "/api/access", "GET", undefined, workHeaders).catch(() => null))?.body?.tailscaleAllowed === true, "Work did not enable tailscaleAllowed");
+    assert.equal((await http(workUrl + "/api/access/tunnel", "POST", { on: true }, workHeaders)).status, 403);
+
+    // P0: CLI subcommands (status, archive, restore, remove).
+    const cliStatus = await command("profile", "status", "--json");
+    assert.equal(cliStatus.code, 0, cliStatus.output);
+    const cliArchive = await command("profile", "archive", "work");
+    assert.equal(cliArchive.code, 0, cliArchive.output);
+    await waitFor(async () => !(await http(workUrl + "/api/health").catch(() => null)), "CLI archive did not stop Work via SIGHUP");
+    const cliRestore = await command("profile", "restore", "work");
+    assert.equal(cliRestore.code, 0, cliRestore.output);
+    await waitFor(async () => (await http(workUrl + "/api/health")).status === 200, "CLI restore did not restart Work via SIGHUP");
+
+    // P1: Managed local T3 Code environment via THREEBOT_T3_BIN.
+    const fakeT3Bin = path.join(root, "fake-t3-bin.mjs");
+    const fixtureT3Path = fileURLToPath(new URL("../scripts/fixture-t3.mts", import.meta.url));
+    await writeFile(fakeT3Bin, `#!/usr/bin/env node
+import { existsSync, mkdirSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const args = process.argv.slice(2);
+const flag = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
+if (args[0] === "serve") {
+  const port = Number(flag("--port") || 4774);
+  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
+  mkdirSync(dataDir, { recursive: true });
+  const { startFakeT3 } = await import(${JSON.stringify(fixtureT3Path)});
+  const srv = await startFakeT3(dataDir, port, { environmentId: "managed-e2e-env", tokens: ["managed-e2e-token"] });
+  process.on("SIGTERM", () => srv.close().then(() => process.exit(0)));
+  process.on("SIGINT", () => srv.close().then(() => process.exit(0)));
+} else if (args[0] === "auth" && args[1] === "session" && args[2] === "issue") {
+  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
+  if (!dataDir || !existsSync(dataDir)) process.exit(1);
+  console.log("managed-e2e-token");
+}
+`, "utf8");
+    await import("node:fs/promises").then(fs => fs.chmod(fakeT3Bin, 0o755));
+    await stop(gateway);
+    const managedGateway = spawn(process.execPath, [cli, "serve"], {
+      env: { ...env, THREEBOT_T3_BIN: fakeT3Bin },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    gateway = managedGateway;
+    managedGateway.stdout?.on("data", chunk => { logs += String(chunk); });
+    managedGateway.stderr?.on("data", chunk => { logs += String(chunk); });
+    await waitFor(async () => (await http(personalUrl + "/api/health")).status === 200, "Gateway with THREEBOT_T3_BIN failed to start");
+
+    const dirWithT3 = (await http(personalUrl + "/api/profiles")).body;
+    assert.equal(dirWithT3.managedT3Available, true);
+    const createdManaged = await http(personalUrl + "/api/profiles", "POST", {
+      name: "Managed",
+      color: "blue",
+      avatar: "work",
+      managedT3: true,
+    }, { origin: personalUrl });
+    assert.equal(createdManaged.status, 201, JSON.stringify(createdManaged.body));
+    const managedEntry = createdManaged.body.entries.find((p: { id: string }) => p.id === createdManaged.body.created);
+    assert.equal(managedEntry.managedT3, true);
+    assert.equal(typeof managedEntry.managedT3Port, "number");
+    assert.equal(managedEntry.t3Url, undefined);
+    await waitFor(async () => (await http(managedEntry.url + "/api/health")).status === 200, "Managed profile gateway failed to start");
+    assert.equal((await http(managedEntry.url + "/t3/.well-known/t3/environment")).body.environmentId, "managed-e2e-env");
+    await waitFor(async () => {
+      const conns = (await http(personalUrl + "/api/profile-connections")).body.connections;
+      return conns.managed?.status === "connected" && conns.managed?.gateway === "available" && conns.managed?.managedT3?.running === true;
+    }, "Managed profile connection did not report running managedT3");
 
   } catch (error) {
     t.diagnostic(logs);

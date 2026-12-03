@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { activate, compareVersions, currentVersion, findRelease, homeDir, installRelease, installedRuntime, prune, rollback, run, runtimePaths, updateLogger } from "./release.mts";
 import { installService, restartService, serviceInstalled, serviceSpec, serviceSupported, uninstallService } from "./service.mts";
 import { randomBytes } from "node:crypto";
-import { addProfile, defaultT3SecretsDir, profileDirectory, readProfiles } from "./profiles.mts";
+import { addProfile, defaultT3SecretsDir, editProfile, profileConnections, profileDirectory, readProfiles, removeProfile, renewProfileToken } from "./profiles.mts";
 import { createAccessStore, createTailscale, findCloudflared, hashPassword, installCloudflared, MIN_PASSWORD, pickServePort, serveOwner, tailnetUrl } from "./remote-access.mts";
 import { antigravityBridgeStatus, installAntigravityBridge, uninstallAntigravityBridge } from "./harness-bridge.mts";
 
@@ -28,6 +28,12 @@ Usage: threebot <command> [options]
   profile add <id> --name <name> --port <n> --t3-url <url> --t3-token-file <file>
                      Add a profile using a separate T3 Code environment.
                        --t3-secrets-dir <dir>  T3's file delivery directory, if used.
+  profile archive <id>    Archive an additional profile and stop its gateway.
+  profile restore <id>    Restore an archived profile and start its gateway.
+  profile remove <id>     Permanently delete an archived profile and its data.
+  profile renew-token <id> --t3-token-file <file>
+                          Update an additional profile's T3 Code access token.
+  profile status [--json] Show T3 and gateway connection status for all profiles.
   status [--json]    Show the version, the service, T3 Code and remote access.
   update [version]   Install the newest release (or <version>) and restart the service.
                        --check          Only say whether there is a newer release
@@ -222,6 +228,20 @@ function primaryToken() {
   return settings().T3_TOKEN || (existsSync(file) ? readFileSync(file, "utf8").trim() : undefined);
 }
 
+function notifyGatewayProfileReload(): boolean {
+  if (process.platform === "win32") return false;
+  const pidPath = path.join(home, "gateway.pid");
+  if (!existsSync(pidPath)) return false;
+  const pid = Number(readFileSync(pidPath, "utf8").trim());
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, "SIGHUP");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function profilesCommand(args: string[], flags: Flags) {
   const [action, id] = args;
   const port = portOf();
@@ -231,9 +251,56 @@ async function profilesCommand(args: string[], flags: Flags) {
     for (const p of entries) say(`${p.name} (${p.id}): ${p.url}${p.archived ? " · archived" : ""}`);
     return;
   }
+  if (action === "status") {
+    const t3Url = settings().T3_URL || "http://127.0.0.1:3773";
+    const connections = await profileConnections({
+      home,
+      profiles: readProfiles(home, port),
+      current: "personal",
+      t3Url,
+      token: primaryToken() ?? "",
+    });
+    if (flags.json) return say(JSON.stringify(connections, null, 2));
+    for (const [profileId, conn] of Object.entries(connections)) {
+      const gw = conn.gateway ?? "unknown";
+      say(`${profileId}: T3=${conn.status} (${conn.url}), gateway=${gw}${conn.gatewayError ? ` (${conn.gatewayError})` : ""}`);
+    }
+    return;
+  }
+  if (action === "archive") {
+    if (!id) fail("Usage: threebot profile archive <id>");
+    await editProfile(home, port, id, { archived: true });
+    const reloaded = notifyGatewayProfileReload();
+    say(`Archived profile ${id}.${reloaded ? " Reloaded running gateway." : ""}`);
+    return;
+  }
+  if (action === "restore") {
+    if (!id) fail("Usage: threebot profile restore <id>");
+    await editProfile(home, port, id, { archived: false });
+    const reloaded = notifyGatewayProfileReload();
+    say(`Restored profile ${id}.${reloaded ? " Reloaded running gateway." : ""}`);
+    return;
+  }
+  if (action === "remove") {
+    if (!id) fail("Usage: threebot profile remove <id>");
+    await removeProfile(home, port, id);
+    const reloaded = notifyGatewayProfileReload();
+    say(`Removed profile ${id}.${reloaded ? " Reloaded running gateway." : ""}`);
+    return;
+  }
+  if (action === "renew-token") {
+    if (!id || typeof flags["t3-token-file"] !== "string") {
+      fail("Usage: threebot profile renew-token <id> --t3-token-file <file>");
+    }
+    const token = (await fs.readFile(flags["t3-token-file"], "utf8")).trim();
+    await renewProfileToken(home, port, id, token, primaryToken());
+    const reloaded = notifyGatewayProfileReload();
+    say(`Renewed T3 token for ${id}.${reloaded ? " Reloaded running gateway." : " Restart Threebot if it's running to apply."}`);
+    return;
+  }
   if (action !== "add" || !id || typeof flags.name !== "string" || typeof flags.port !== "string"
       || typeof flags["t3-url"] !== "string" || typeof flags["t3-token-file"] !== "string") {
-    fail("Usage: threebot profile add <id> --name <name> --port <n> --t3-url <url> --t3-token-file <file>");
+    fail("Usage: threebot profile <list|add|archive|restore|remove|renew-token|status> ...");
   }
   const token = (await fs.readFile(flags["t3-token-file"], "utf8")).trim();
   const profile = await addProfile({
@@ -242,7 +309,8 @@ async function profilesCommand(args: string[], flags: Flags) {
     id, name: flags.name, port: Number(flags.port), t3Url: flags["t3-url"], token,
     t3SecretsDir: typeof flags["t3-secrets-dir"] === "string" ? flags["t3-secrets-dir"] : undefined,
   });
-  say(`Added ${profile.name}. Turn on Settings → Beta → User profiles, or restart Threebot if it's already on, to open it from the profile switcher.`);
+  const reloaded = notifyGatewayProfileReload();
+  say(`Added ${profile.name}.${reloaded ? " Reloaded running gateway." : " Turn on Settings → Beta → User profiles, or restart Threebot if it's already on, to open it from the profile switcher."}`);
 }
 
 async function status(flags: Flags) {
