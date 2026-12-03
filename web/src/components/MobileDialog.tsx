@@ -32,15 +32,15 @@ function Option({ title, badge, text, items }: { title: string; badge?: string; 
   </div>;
 }
 
-function LinkView({ link }: { link: MobileLink }) {
+function LinkView({ link, allowCloudflare = true }: { link: MobileLink; allowCloudflare?: boolean }) {
   if (link.kind === "none") return <>
     <div className="min-h-0 overflow-y-auto p-4">
-      <p className="text-[13px] leading-5 text-muted">Your phone needs a way to reach this computer. Pick one.</p>
+      <p className="text-[13px] leading-5 text-muted">Your phone needs a way to reach this computer.{allowCloudflare ? " Pick one." : ""}</p>
       <div className="mt-3 space-y-3">
-        <Option title="Tailscale" badge="Recommended" text="Private and fixed link, free for personal use."
+        <Option title="Tailscale" badge={allowCloudflare ? "Recommended" : undefined} text="Private and fixed link, free for personal use."
           items={["Install Tailscale on this computer and your phone, same account.", "In the Tailscale admin, turn on HTTPS certificates.", "Turn on Tailscale in Remote access."]} />
-        <Option title="Cloudflare link" text="No account needed. Public link behind your Threebot password; it changes on every restart."
-          items={["Set a password in Remote access.", "Turn on Cloudflare link."]} />
+        {allowCloudflare && <Option title="Cloudflare link" text="No account needed. Public link behind your Threebot password; it changes on every restart."
+          items={["Set a password in Remote access.", "Turn on Cloudflare link."]} />}
       </div>
     </div>
     <div className="shrink-0 border-t border-line p-3">
@@ -53,7 +53,7 @@ function LinkView({ link }: { link: MobileLink }) {
     {link.kind === "tailscale" ? <>
       <div className="mt-4"><Steps items={["Install Tailscale on your phone and sign in with the same account.", "Scan the code and open the link.", "Add it to your Home Screen from the browser's Share or ⋮ menu, so it opens like an app."]} /></div>
       <p className="mt-4 text-[12.5px] leading-5 text-muted">Private: only you can open it, from devices on your tailnet. Works while this computer is awake.</p>
-      <p className="mt-2 text-[12.5px] text-muted">Can't use Tailscale on this phone? <button type="button" onClick={openRemoteAccess} className="text-accent underline-offset-2 hover:underline">Use a Cloudflare link instead</button></p>
+      {allowCloudflare && <p className="mt-2 text-[12.5px] text-muted">Can't use Tailscale on this phone? <button type="button" onClick={openRemoteAccess} className="text-accent underline-offset-2 hover:underline">Use a Cloudflare link instead</button></p>}
     </> : <>
       <div className="mt-4"><Steps items={["Scan the code and sign in with your Threebot password.", "Add it to your Home Screen from the browser's Share or ⋮ menu."]} /></div>
       <p className="mt-4 text-[12.5px] leading-5 text-muted">Public link: anyone who has it sees the sign-in page. It changes each time Threebot restarts, so scan again then. For a fixed private link, set up Tailscale.</p>
@@ -71,6 +71,9 @@ export function MobileDialog() {
   };
   useEffect(() => { void load(); }, []);
 
+  const link = state ? mobileLink(state) : null;
+  const secondaryTailscaleLink: MobileLink = link?.kind === "tailscale" ? link : { kind: "none" };
+
   return <Modal title="Get Threebot for mobile" onClose={() => openDialog(null)} className="w-[420px] max-w-full">
     {!state
       ? <div className="min-h-0 overflow-y-auto p-4">
@@ -81,8 +84,10 @@ export function MobileDialog() {
           </div>
           : <div role="status" className="grid h-24 place-items-center"><Spinner size={18} /></div>}
       </div>
-      : state.localOnly
+      : state.localOnly && !state.tailscaleAllowed
         ? <div className="min-h-0 overflow-y-auto p-4"><p className="text-[13px] leading-5 text-muted">This profile is only available on this device. Switch to the Personal profile to set up mobile access.</p></div>
-        : <LinkView link={mobileLink(state)} />}
+        : state.localOnly && state.tailscaleAllowed
+          ? <LinkView link={secondaryTailscaleLink} allowCloudflare={false} />
+          : <LinkView link={link!} />}
   </Modal>;
 }

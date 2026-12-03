@@ -45,6 +45,7 @@ export type AccessState = {
   cloudflareAccess: { emails: string[]; url: string | null } | null;
   landingOnly: boolean;
   localOnly?: boolean;
+  tailscaleAllowed?: boolean;
 };
 
 /** Settings → Usage stats. `choice` is null until the user has answered the one-time question. */
@@ -72,23 +73,71 @@ export type AuditEntry = {
 
 export type ProfileColor = "slate" | "blue" | "green" | "purple" | "rose" | "amber";
 export type ProfileAvatar = "initials" | "person" | "work" | "book" | "code" | "star";
-export type UserProfile = { id: string; name: string; url: string; color?: ProfileColor; avatar?: ProfileAvatar; archived?: boolean };
-export type ProfileDirectory = { current: string; entries: UserProfile[] };
+export type UserProfile = {
+  id: string;
+  name: string;
+  url: string;
+  port?: number;
+  color?: ProfileColor;
+  avatar?: ProfileAvatar;
+  archived?: boolean;
+  t3Url?: string;
+  t3SecretsDir?: string;
+  managedT3?: boolean;
+  managedT3Port?: number;
+  allowTailscale?: boolean;
+};
+export type ProfileDirectory = { current: string; entries: UserProfile[]; managedT3Available?: boolean };
 export type ProfileConnection = {
   url: string; label?: string | null; version?: string | null;
   status: "connected" | "offline" | "different-environment" | "token-required" | "unchecked" | "archived";
   gateway?: "available" | "unavailable" | "archived";
+  gatewayError?: string | null;
+  retryInMs?: number | null;
+  managedT3?: { running: boolean; lastError?: string | null };
 };
 export type BotMapEdge = { from: string; to: string; count: number };
+
+export type AddProfileInput =
+  | { name: string; color: ProfileColor; avatar: ProfileAvatar; managedT3: true; allowTailscale?: boolean }
+  | { name: string; color: ProfileColor; avatar: ProfileAvatar; managedT3?: false; t3Url: string; token: string; t3SecretsDir?: string; allowTailscale?: boolean };
+
+export type EditProfilePatch = {
+  name?: string;
+  color?: ProfileColor;
+  avatar?: ProfileAvatar;
+  archived?: boolean;
+  allowTailscale?: boolean;
+  t3Token?: string;
+  port?: number;
+  t3Url?: string;
+  t3SecretsDir?: string;
+};
 
 export const api = {
   profiles: (signal?: AbortSignal) => req<ProfileDirectory | null>("/api/profiles", { signal, cache: "no-store" }),
   profileConnections: (signal?: AbortSignal) =>
     req<{ connections: Record<string, ProfileConnection> }>("/api/profile-connections", { signal, cache: "no-store" }),
-  addProfile: (input: { name: string; color: ProfileColor; avatar: ProfileAvatar; t3Url: string; token: string; t3SecretsDir?: string }) =>
+  addProfile: (input: AddProfileInput) =>
     req<ProfileDirectory & { created: string }>("/api/profiles", { method: "POST", body: JSON.stringify(input) }),
-  editProfile: (id: string, patch: { name?: string; color?: ProfileColor; avatar?: ProfileAvatar; archived?: boolean; t3Token?: string }) =>
+  editProfile: (id: string, patch: EditProfilePatch) =>
     req<ProfileDirectory>(`/api/profiles/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteProfile: (id: string) =>
+    req<ProfileDirectory>(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  restartProfile: (id: string) =>
+    req<ProfileDirectory>(`/api/profiles/${encodeURIComponent(id)}/restart`, { method: "POST", body: "{}" }),
+  exportProfileUrl: (id: string, includeVault = true) =>
+    `/api/profiles/${encodeURIComponent(id)}/export${includeVault ? "?includeVault=1" : ""}`,
+  importProfile: (id: string, file: Blob | ArrayBuffer | string) => {
+    const contentType = typeof file === "string" ? "application/json"
+      : file instanceof File && file.name.endsWith(".json") ? "application/json"
+      : "application/gzip";
+    return req<{ ok: true; restored: string[] }>(`/api/profiles/${encodeURIComponent(id)}/import`, {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body: file,
+    });
+  },
   botMap: (signal?: AbortSignal) => req<{ edges: BotMapEdge[]; unread: string[] }>("/api/bot-map", { signal }),
   machines: (fresh = false) => req<{ machines: Machine[]; linksSupported: boolean }>(`/api/machines${fresh ? "?fresh=1" : ""}`),
   pairMachine: (environmentId: string, code: string, url?: string) => req<{ environmentId: string; baseUrl: string }>(`/api/machines/${encodeURIComponent(environmentId)}/pair`, { method: "POST", body: JSON.stringify({ code, ...(url ? { url } : {}) }) }),

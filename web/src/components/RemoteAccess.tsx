@@ -63,7 +63,7 @@ export function RemoteAccessPane() {
       </form>}
     </Row>
   );
-  if (state.localOnly) return <>
+  if (state.localOnly && !state.tailscaleAllowed) return <>
     <p className="mb-5 text-[13px] leading-5 text-muted">This profile is available on this device. Remote access is configured in the Personal profile.</p>
     {error && <p role="alert" className="mb-4 text-[13px] text-danger">{error}</p>}
     <Group title="Local sign-in">{passwordRow}</Group>
@@ -84,9 +84,7 @@ export function RemoteAccessPane() {
     tsAction = <Pill disabled={busy !== null} onClick={() => void act("tailscale", () => api.tailscale(true))}>{busy === "tailscale" ? "Setting up…" : "Turn on"}</Pill>;
   }
 
-  return <>
-    <p className="mb-5 text-[13px] leading-5 text-muted">Open Threebot on your phone and other computers. Tailscale keeps it private to your own devices. A Cloudflare link works from anywhere and asks for a password.</p>
-    {error && <p role="alert" className="mb-4 rounded-xl bg-danger/10 px-3.5 py-3 text-[13px] text-danger">{error}</p>}
+  const tailscaleGroup = (
     <Group title="Private · Tailscale">
       <Row title="Tailscale" desc={tsDesc}>
         {tsAction}
@@ -94,6 +92,19 @@ export function RemoteAccessPane() {
       </Row>
       {(ts.fromEnv || (ts.enabled && ts.https)) && ts.serving !== false && ts.url && <ScanLink url={ts.url} />}
     </Group>
+  );
+
+  if (state.localOnly && state.tailscaleAllowed) return <>
+    <p className="mb-5 text-[13px] leading-5 text-muted">This profile is available on this device and over your private Tailscale network.</p>
+    {error && <p role="alert" className="mb-4 rounded-xl bg-danger/10 px-3.5 py-3 text-[13px] text-danger">{error}</p>}
+    {tailscaleGroup}
+    <Group title="Local sign-in">{passwordRow}</Group>
+  </>;
+
+  return <>
+    <p className="mb-5 text-[13px] leading-5 text-muted">Open Threebot on your phone and other computers. Tailscale keeps it private to your own devices. A Cloudflare link works from anywhere and asks for a password.</p>
+    {error && <p role="alert" className="mb-4 rounded-xl bg-danger/10 px-3.5 py-3 text-[13px] text-danger">{error}</p>}
+    {tailscaleGroup}
     <Group title="Your own domain · Google sign-in">
       <Row title="Cloudflare Access" desc={state.cloudflareAccess ? <>On. {state.cloudflareAccess.emails.join(", ")} can sign in with Google on your domain.{state.cloudflareAccess.url && <Address url={state.cloudflareAccess.url} />}</> : "Put Threebot on your own domain and sign in with Google instead of a password. Takes about 15 minutes in Cloudflare and Google."}>
         {!state.cloudflareAccess && <Link href={ACCESS_GUIDE}>Guide</Link>}

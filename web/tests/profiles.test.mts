@@ -10,7 +10,21 @@ import { buildOnce, domWindow, entryChunk } from "./support.mts";
 
 type ProfileDirectory = {
   current: string;
-  entries: Array<{ id: string; name: string; url: string; color?: string; avatar?: string; archived?: boolean }>;
+  managedT3Available?: boolean;
+  entries: Array<{
+    id: string;
+    name: string;
+    url: string;
+    port?: number;
+    color?: string;
+    avatar?: string;
+    archived?: boolean;
+    t3Url?: string;
+    t3SecretsDir?: string;
+    managedT3?: boolean;
+    managedT3Port?: number;
+    allowTailscale?: boolean;
+  }>;
 };
 
 const channels: MessageChannel[] = [];
@@ -100,7 +114,7 @@ const setInput = async (el: HTMLInputElement | null | undefined, value: string) 
 const findButton = (text: string, scope: ParentNode = document) =>
   [...scope.querySelectorAll("button")].find((el) => el.textContent?.trim() === text);
 const inputByLabel = (labelText: string, scope: ParentNode = document): HTMLInputElement | undefined => {
-  const label = [...scope.querySelectorAll("label")].find((el) => el.textContent?.includes(labelText));
+  const label = [...scope.querySelectorAll("label")].find((el) => el.textContent?.trim().startsWith(labelText));
   return label?.querySelector("input") ?? undefined;
 };
 
@@ -484,5 +498,272 @@ test("MobileDialog with localOnly shows local-only message and hides Tailscale a
   assert.match(dialogText, /This profile is only available on this device/);
   assert.match(dialogText, /Personal profile/);
   assert.doesNotMatch(dialogText, /Tailscale/);
+  assert.doesNotMatch(dialogText, /Cloudflare/);
+});
+
+test("ProfileSwitcher shows online/offline status dots and opens manager in a new tab from secondary profiles", async () => {
+  const secondaryDirectory: ProfileDirectory = {
+    current: "work",
+    entries: [
+      { id: "personal", name: "Personal", url: "http://127.0.0.1:3780" },
+      { id: "work", name: "Work", url: "http://work.threebot.localhost:3781", color: "blue", avatar: "work" },
+      { id: "lab", name: "Lab", url: "http://lab.threebot.localhost:3782" },
+    ],
+  };
+  handler = async (url) => {
+    if (url === "/api/profiles") return Response.json(secondaryDirectory);
+    if (url === "/api/profile-connections") {
+      return Response.json({
+        connections: {
+          personal: { url: "http://127.0.0.1:3773", status: "connected", gateway: "available" },
+          work: { url: "http://127.0.0.1:4773", status: "connected", gateway: "available" },
+          lab: { url: "http://127.0.0.1:5773", status: "offline", gateway: "unavailable" },
+        },
+      });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+  const opened: Array<{ url: unknown; target: unknown; features: unknown }> = [];
+  const origOpen = window.open;
+  window.open = ((url?: string | URL, target?: string, features?: string) => {
+    opened.push({ url, target, features });
+    return null;
+  }) as typeof window.open;
+
+  try {
+    await render(h(ProfileSwitcher));
+    await click(document.querySelector('[aria-label^="Switch profile"]'));
+
+    const items = [...document.querySelectorAll('[role="menuitem"]')];
+    const personalItem = items.find((el) => el.textContent?.includes("Personal"));
+    const labItem = items.find((el) => el.textContent?.includes("Lab"));
+    assert.equal(personalItem?.querySelector('[data-status]')?.getAttribute("data-status"), "online");
+    assert.equal(labItem?.querySelector('[data-status]')?.getAttribute("data-status"), "offline");
+    assert.match(labItem?.textContent ?? "", /Offline/);
+
+    await click(items.find((el) => el.textContent?.includes("Manage profiles")));
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].url, "http://127.0.0.1:3780/?profiles=manage");
+    assert.equal(opened[0].target, "_blank");
+    assert.equal(opened[0].features, "noopener");
+  } finally {
+    window.open = origOpen;
+  }
+});
+
+test("ProfileManager surfaces gatewayError diagnostics, Restart button, connection editing, and permanent Delete", async () => {
+  let directoryState: ProfileDirectory = {
+    current: "personal",
+    entries: [
+      { id: "personal", name: "Personal", url: "http://127.0.0.1:3780" },
+      { id: "work", name: "Work", url: "http://work.threebot.localhost:3781", port: 3781, t3Url: "http://127.0.0.1:4773", t3SecretsDir: "/tmp/work-secrets" },
+      { id: "old", name: "Old", url: "http://old.threebot.localhost:3782", archived: true },
+    ],
+  };
+  handler = async (url, init) => {
+    if (url === "/api/profile-connections") {
+      return Response.json({
+        connections: {
+          personal: { url: "http://127.0.0.1:3773", status: "connected", gateway: "available" },
+          work: { url: "http://127.0.0.1:4773", status: "offline", gateway: "unavailable", gatewayError: "Port 3781 in use", retryInMs: 5000 },
+          old: { url: "http://127.0.0.1:5773", status: "archived", gateway: "archived" },
+        },
+      });
+    }
+    if (url === "/api/profiles/work/restart" && init.method === "POST") {
+      return Response.json(directoryState);
+    }
+    if (url === "/api/profiles/work" && init.method === "PATCH") {
+      const patch = JSON.parse(String(init.body));
+      directoryState = {
+        ...directoryState,
+        entries: directoryState.entries.map((e) => e.id === "work" ? { ...e, ...patch } : e),
+      };
+      return Response.json(directoryState);
+    }
+    if (url === "/api/profiles/old" && init.method === "DELETE") {
+      directoryState = {
+        ...directoryState,
+        entries: directoryState.entries.filter((e) => e.id !== "old"),
+      };
+      return Response.json(directoryState);
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+
+  function Harness() {
+    const [pane, setPane] = useState("manage");
+    const [directory, setDirectory] = useState(directoryState);
+    return pane ? h(ProfileManager, { pane, setPane, directory, setDirectory, startup: false, setStartup: () => {} }) : null;
+  }
+  await render(h(Harness));
+
+  const workRow = [...document.querySelectorAll("li")].find((li) => li.textContent?.includes("Work"));
+  assert.match(workRow?.textContent ?? "", /Port 3781 in use/);
+  assert.match(workRow?.textContent ?? "", /Retrying in 5s/);
+
+  // Restart button
+  await click(findButton("Restart", workRow));
+  assert.ok(calls.some((c) => c.url === "/api/profiles/work/restart" && c.method === "POST"));
+
+  // Edit connection fields + allowTailscale
+  await click(document.querySelector('button[aria-label="Edit Work"]'));
+  await setInput(inputByLabel("Profile port"), "3791");
+  await setInput(inputByLabel("T3 Code URL"), "http://127.0.0.1:4883");
+  await setInput(inputByLabel("T3 secrets directory (optional)"), "/tmp/work-secrets-v2");
+  await click(inputByLabel("Allow Tailscale remote access"));
+  await click(findButton("Save"));
+  assert.deepEqual(calls.find((c) => c.url === "/api/profiles/work" && c.method === "PATCH")?.body, {
+    name: "Work",
+    color: "slate",
+    avatar: "initials",
+    port: 3791,
+    t3Url: "http://127.0.0.1:4883",
+    t3SecretsDir: "/tmp/work-secrets-v2",
+    allowTailscale: true,
+  });
+
+  // Permanent delete for archived Old
+  const oldRow = [...document.querySelectorAll("li")].find((li) => li.textContent?.includes("Old"));
+  await click(findButton("Delete", oldRow));
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Permanently delete Old/);
+  await click(findButton("Delete permanently"));
+  assert.ok(calls.some((c) => c.url === "/api/profiles/old" && c.method === "DELETE"));
+  assert.equal(document.querySelector('[role="dialog"]')?.textContent?.includes("Old"), false);
+});
+
+test("ProfileManager Add profile offers Managed local T3 Code when managedT3Available is true and shows badge", async () => {
+  const dir: ProfileDirectory = {
+    current: "personal",
+    managedT3Available: true,
+    entries: [
+      { id: "personal", name: "Personal", url: "http://127.0.0.1:3780" },
+      { id: "auto", name: "Auto", url: "http://auto.threebot.localhost:3781", managedT3: true, allowTailscale: true },
+    ],
+  };
+  handler = async (url, init) => {
+    if (url === "/api/profile-connections") {
+      return Response.json({
+        connections: {
+          personal: { url: "http://127.0.0.1:3773", status: "connected", gateway: "available" },
+          auto: { url: "http://127.0.0.1:4773", status: "connected", gateway: "available", managedT3: { running: true, lastError: null } },
+        },
+      });
+    }
+    if (url === "/api/profiles" && init.method === "POST") {
+      return Response.json({ ...dir, created: "auto-2" }, { status: 201 });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+
+  function Harness() {
+    const [pane, setPane] = useState("manage");
+    const [directory, setDirectory] = useState(dir);
+    return pane ? h(ProfileManager, { pane, setPane, directory, setDirectory, startup: false, setStartup: () => {} }) : null;
+  }
+  await render(h(Harness));
+
+  const autoRow = [...document.querySelectorAll("li")].find((li) => li.textContent?.includes("Auto"));
+  assert.match(autoRow?.textContent ?? "", /Managed T3/);
+  assert.match(autoRow?.textContent ?? "", /Managed T3 running/);
+  assert.match(autoRow?.textContent ?? "", /Tailscale/);
+
+  await click(findButton("Add profile"));
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Managed local T3 Code \(automatic\)/);
+  assert.equal(inputByLabel("T3 Code URL") === undefined, true, "manual T3 fields hidden in managed mode");
+  assert.equal(document.querySelector('input[type="url"]') === null, true, "no T3 URL input rendered in managed mode");
+
+  await setInput(inputByLabel("Profile name"), "Auto Two");
+  await click(inputByLabel("Allow Tailscale remote access"));
+  await click(findButton("Add profile"));
+
+  const postCall = calls.find((c) => c.url === "/api/profiles" && c.method === "POST");
+  assert.deepEqual(postCall?.body, {
+    name: "Auto Two",
+    color: "slate",
+    avatar: "initials",
+    managedT3: true,
+    allowTailscale: true,
+  });
+});
+
+test("ProfileManager Export backup link and Import backup file picker work", async () => {
+  handler = async (url, init) => {
+    if (url === "/api/profile-connections") return Response.json({ connections: {} });
+    if (url === "/api/profiles") return Response.json(baseDirectory);
+    if (url === "/api/profiles/work/import" && init.method === "POST") {
+      return Response.json({ ok: true, restored: ["bots", "settings"] });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+
+  function Harness() {
+    const [pane, setPane] = useState("manage");
+    const [directory, setDirectory] = useState(baseDirectory);
+    return pane ? h(ProfileManager, { pane, setPane, directory, setDirectory, startup: false, setStartup: () => {} }) : null;
+  }
+  await render(h(Harness));
+
+  const workRow = [...document.querySelectorAll("li")].find((li) => li.textContent?.includes("Work"));
+  const exportLink = [...(workRow?.querySelectorAll("a") ?? [])].find((a) => a.textContent?.includes("Export backup"));
+  assert.equal(exportLink?.getAttribute("href"), "/api/profiles/work/export?includeVault=1");
+  assert.equal(exportLink?.getAttribute("download"), "work.threebot-profile.json.gz");
+
+  await click(findButton("Import backup", workRow));
+  const fileInput = document.querySelector('input[type="file"][aria-label="Import backup file"]') as HTMLInputElement;
+  assert.ok(fileInput);
+  const file = new window.File([JSON.stringify({ version: 1 })], "work.threebot-profile.json", { type: "application/json" });
+  Object.defineProperty(fileInput, "files", { configurable: true, value: [file] });
+  await act(async () => {
+    fileInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await flush();
+
+  assert.ok(calls.some((c) => c.url === "/api/profiles/work/import" && c.method === "POST"));
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Imported backup for Work \(bots, settings\)/);
+});
+
+test("RemoteAccessPane with localOnly and tailscaleAllowed shows Tailscale and hides Cloudflare", async () => {
+  handler = async (url) => {
+    if (url === "/api/access") {
+      return Response.json({
+        password: { set: false, fromEnv: false },
+        tailscale: { installed: true, running: true, https: true, enabled: true, url: "https://work.ts.net", users: ["alice"], fromEnv: false },
+        tunnel: { enabled: false, url: null, error: null, available: true },
+        cloudflareAccess: null,
+        landingOnly: false,
+        localOnly: true,
+        tailscaleAllowed: true,
+      });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+  await render(h(RemoteAccessPane));
+  const text = host.textContent ?? "";
+  assert.match(text, /Private · Tailscale/);
+  assert.match(text, /https:\/\/work\.ts\.net/);
+  assert.match(text, /Local sign-in/);
+  assert.doesNotMatch(text, /Cloudflare/);
+});
+
+test("MobileDialog with localOnly and tailscaleAllowed shows Tailscale and hides Cloudflare", async () => {
+  handler = async (url) => {
+    if (url === "/api/access") {
+      return Response.json({
+        password: { set: false, fromEnv: false },
+        tailscale: { installed: true, running: true, https: true, enabled: true, url: "https://work.ts.net", users: ["alice"], fromEnv: false },
+        tunnel: { enabled: false, url: null, error: null, available: true },
+        cloudflareAccess: null,
+        landingOnly: false,
+        localOnly: true,
+        tailscaleAllowed: true,
+      });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+  await render(h(MobileDialog));
+  const dialogText = document.querySelector('[role="dialog"]')?.textContent ?? "";
+  assert.match(dialogText, /https:\/\/work\.ts\.net/);
+  assert.match(dialogText, /Install Tailscale on your phone/);
   assert.doesNotMatch(dialogText, /Cloudflare/);
 });

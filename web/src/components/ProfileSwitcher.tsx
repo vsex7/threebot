@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Plus, Settings2, UserRound } from "lucide-react";
-import { api, type ProfileDirectory } from "../lib/api";
+import { api, type ProfileConnection, type ProfileDirectory } from "../lib/api";
 import { useApp } from "../store";
 import { Menu, RoundButton } from "./ui";
 import { ProfileIcon, ProfileManager, profileDestination, type ProfilePane } from "./ProfileManager";
@@ -10,8 +10,19 @@ function readStartup() {
   try { return window.localStorage.getItem(STARTUP_KEY) === "true"; } catch { return false; }
 }
 
+function statusDot(connection?: ProfileConnection) {
+  if (!connection) return null;
+  const offline = connection.gateway === "unavailable" || connection.status === "offline";
+  const online = connection.status === "connected" && connection.gateway !== "unavailable";
+  const color = online ? "bg-success" : offline ? "bg-danger" : "bg-attention";
+  const label = online ? "Online" : offline ? "Offline" : "Attention needed";
+  return <span aria-label={label} title={label} data-status={online ? "online" : offline ? "offline" : "attention"}
+    className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-1 ring-elevated ${color}`} />;
+}
+
 export function ProfileSwitcher() {
   const [directory, setDirectory] = useState<ProfileDirectory | null>(null);
+  const [connections, setConnections] = useState<Record<string, ProfileConnection>>({});
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [pane, setPane] = useState<ProfilePane | null>(null);
   const [launch] = useState(() => new URL(window.location.href));
@@ -48,7 +59,7 @@ export function ProfileSwitcher() {
     else {
       const url = new URL(defaultProfile.url);
       url.searchParams.set("profiles", mode);
-      location.assign(url);
+      window.open(url.href, "_blank", "noopener");
     }
   };
   const toggleStartup = (value: boolean) => {
@@ -67,17 +78,27 @@ export function ProfileSwitcher() {
           if (next && Array.isArray(next.entries)) setDirectory(next);
           else { setDirectory(null); setMenu(null); }
         }).catch(() => {});
+        void api.profileConnections().then(res => {
+          setConnections(res.connections ?? {});
+        }).catch(() => {});
       }}>
       <ProfileIcon profile={current} small />
     </RoundButton>
     {menu && <Menu {...menu} onClose={() => setMenu(null)} items={[
-      ...directory.entries.filter(profile => !profile.archived).map(profile => ({
-        label: profile.name,
-        detail: profile.id === current.id ? "Current" : undefined,
-        icon: profile.id === current.id ? <Check size={14} /> : <UserRound size={14} />,
-        disabled: profile.id === current.id,
-        onSelect: () => location.assign(profileDestination(profile)),
-      })),
+      ...directory.entries.filter(profile => !profile.archived).map(profile => {
+        const connection = connections[profile.id];
+        const offline = connection && (connection.gateway === "unavailable" || connection.status === "offline");
+        return {
+          label: profile.name,
+          detail: profile.id === current.id ? "Current" : offline ? "Offline" : undefined,
+          icon: <span className="relative inline-flex items-center justify-center">
+            {profile.id === current.id ? <Check size={14} /> : <UserRound size={14} />}
+            {statusDot(connection)}
+          </span>,
+          disabled: profile.id === current.id,
+          onSelect: () => location.assign(profileDestination(profile)),
+        };
+      }),
       "divider",
       { label: "Add profile", icon: <Plus size={14} />, onSelect: () => openManager("add") },
       { label: "Manage profiles", icon: <Settings2 size={14} />, onSelect: () => openManager("manage") },
