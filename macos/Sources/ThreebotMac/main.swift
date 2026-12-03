@@ -100,16 +100,63 @@ private let notificationScript = """
 })();
 """
 
+private struct ProfileEntry: Decodable {
+    let id: String
+    let name: String
+    let url: String
+    let archived: Bool?
+}
+
+private struct ProfileDirectory: Decodable {
+    let current: String
+    let entries: [ProfileEntry]
+}
+
+private func deterministicUUID(for key: String) -> UUID {
+    var bytes = [UInt8](repeating: 0, count: 16)
+    var hash1: UInt64 = 0xcbf29ce484222325
+    var hash2: UInt64 = 0x84222325cbf29ce4
+    for byte in key.utf8 {
+        hash1 = (hash1 ^ UInt64(byte)) &* 0x100000001b3
+        hash2 = (hash2 &* 0x100000001b3) ^ UInt64(byte)
+    }
+    withUnsafeBytes(of: hash1.bigEndian) { ptr in
+        for i in 0..<8 { bytes[i] = ptr[i] }
+    }
+    withUnsafeBytes(of: hash2.bigEndian) { ptr in
+        for i in 0..<8 { bytes[8 + i] = ptr[i] }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    return UUID(uuid: (
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
-    WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate, NSWindowDelegate {
+    WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate, NSWindowDelegate, NSMenuDelegate {
+    private struct ProfileWindow {
+        let id: String
+        let originURL: URL
+        let window: NSWindow
+        let webView: WKWebView
+    }
+
     private let gateway = gatewayURL()
     private var notificationPermission = "default"
     // Page notification id -> macOS request identifier. A reused tag replaces the earlier entry.
     private var notificationRequests: [String: String] = [:]
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var profilesMenu: NSMenu!
+    private var cachedProfiles: [ProfileEntry] = []
+    private var profileWindows: [String: ProfileWindow] = [:]
     private var popupViews: [ObjectIdentifier: WKWebView] = [:]
+    private var popupOpeners: [ObjectIdentifier: WKWebView] = [:]
     private var documentWindows: [NSWindow] = []
     private var downloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadDestinations: [ObjectIdentifier: (temporary: URL, chosen: URL)] = [:]
@@ -149,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // UserNotifications needs an app bundle; a bare `swift run` binary loads without it.
         guard Bundle.main.bundleIdentifier != nil else {
             webView.load(URLRequest(url: gateway))
+            Task { await fetchAndPopulateProfilesMenu() }
             return
         }
         UNUserNotificationCenter.current().delegate = self
@@ -156,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         Task {
             await refreshNotificationPermission()
             webView.load(URLRequest(url: gateway))
+            await fetchAndPopulateProfilesMenu()
         }
     }
 
@@ -306,6 +355,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         viewItem.submenu = view
         menu.addItem(viewItem)
 
+        profilesMenu = NSMenu(title: "Profiles")
+        profilesMenu.delegate = self
+        populateProfilesMenu(with: nil)
+        let profilesItem = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
+        profilesItem.submenu = profilesMenu
+        menu.addItem(profilesItem)
+
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
@@ -321,34 +377,218 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.windowsMenu = windowMenu
     }
 
+    private func activeWebView() -> WKWebView {
+        (NSApp.keyWindow?.contentView as? WKWebView) ?? webView
+    }
+
     @objc private func reloadPage() {
-        if webView.url == nil { webView.load(URLRequest(url: gateway)) }
-        else { webView.reload() }
+        let target = activeWebView()
+        if target.url == nil {
+            let origin = windowOrigin(for: target)
+            target.load(URLRequest(url: origin))
+        } else {
+            target.reload()
+        }
     }
 
-    @objc private func zoomIn() { webView.pageZoom = min(2, webView.pageZoom + 0.1) }
-    @objc private func zoomOut() { webView.pageZoom = max(0.5, webView.pageZoom - 0.1) }
-    @objc private func actualSize() { webView.pageZoom = 1 }
+    @objc private func zoomIn() { let v = activeWebView(); v.pageZoom = min(2, v.pageZoom + 0.1) }
+    @objc private func zoomOut() { let v = activeWebView(); v.pageZoom = max(0.5, v.pageZoom - 0.1) }
+    @objc private func actualSize() { activeWebView().pageZoom = 1 }
 
-    private func isSameOrigin(_ url: URL) -> Bool {
-        url.scheme == gateway.scheme && url.host == gateway.host && url.port == gateway.port
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === profilesMenu {
+            Task { await fetchAndPopulateProfilesMenu() }
+        }
     }
 
-    private func isLocalBlob(_ url: URL) -> Bool {
+    @objc private func refreshProfilesFromMenu() {
+        Task { await fetchAndPopulateProfilesMenu() }
+    }
+
+    @objc private func openProfileFromMenu(_ sender: NSMenuItem) {
+        guard let entry = sender.representedObject as? ProfileEntry,
+              let url = URL(string: entry.url) else { return }
+        openProfileWindow(url: url, title: "Threebot — \(entry.name)", profileId: entry.id)
+    }
+
+    private func fetchAndPopulateProfilesMenu() async {
+        let endpoint = gateway.appendingPathComponent("api/profiles")
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 3
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            populateProfilesMenu(with: nil)
+            return
+        }
+        let directory = try? JSONDecoder().decode(ProfileDirectory?.self, from: data) ?? nil
+        cachedProfiles = directory?.entries ?? []
+        populateProfilesMenu(with: directory)
+    }
+
+    private func populateProfilesMenu(with directory: ProfileDirectory?) {
+        guard profilesMenu != nil else { return }
+        profilesMenu.removeAllItems()
+        let activeEntries = directory?.entries.filter { $0.archived != true } ?? []
+        if activeEntries.isEmpty {
+            let empty = profilesMenu.addItem(withTitle: "No profiles available", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+        } else {
+            for entry in activeEntries {
+                let item = profilesMenu.addItem(withTitle: entry.name, action: #selector(openProfileFromMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry
+                if let entryURL = URL(string: entry.url) {
+                    let key = originKey(for: entryURL)
+                    let isOpen = isSameOrigin(entryURL, gateway) ? window.isVisible : (profileWindows[key] != nil)
+                    if isOpen {
+                        item.state = .on
+                    }
+                }
+            }
+        }
+        profilesMenu.addItem(.separator())
+        let refresh = profilesMenu.addItem(withTitle: "Refresh Profiles", action: #selector(refreshProfilesFromMenu), keyEquivalent: "")
+        refresh.target = self
+    }
+
+    private func originKey(for url: URL) -> String {
+        let scheme = (url.scheme ?? "http").lowercased()
+        let host = unbracketed(url.host ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    private func isSameOrigin(_ url: URL, _ other: URL? = nil) -> Bool {
+        let target = other ?? gateway
+        return url.scheme?.lowercased() == target.scheme?.lowercased()
+            && unbracketed(url.host ?? "").lowercased() == unbracketed(target.host ?? "").lowercased()
+            && (url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)) == (target.port ?? (target.scheme?.lowercased() == "https" ? 443 : 80))
+    }
+
+    private func profileIDFromURL(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "http",
+              let port = url.port, (1...65535).contains(port),
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if host == "127.0.0.1" {
+            return "personal"
+        }
+        let suffix = ".threebot.localhost"
+        guard host.hasSuffix(suffix) else { return nil }
+        let prefix = String(host.dropLast(suffix.count))
+        guard !prefix.isEmpty, !prefix.contains("."),
+              prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+            return nil
+        }
+        return prefix
+    }
+
+    private func isProfileURL(_ url: URL) -> Bool {
+        profileIDFromURL(url) != nil
+    }
+
+    private func profileTitle(for url: URL) -> String {
+        let key = originKey(for: url)
+        if let entry = cachedProfiles.first(where: {
+            guard let entryURL = URL(string: $0.url) else { return false }
+            return originKey(for: entryURL) == key
+        }) {
+            return "Threebot — \(entry.name)"
+        }
+        if let id = profileIDFromURL(url) {
+            return "Threebot — \(id)"
+        }
+        return "Threebot"
+    }
+
+    private func windowOrigin(for view: WKWebView) -> URL {
+        if view === webView { return gateway }
+        if let match = profileWindows.values.first(where: { $0.webView === view }) {
+            return match.originURL
+        }
+        if let opener = popupOpeners[ObjectIdentifier(view)] {
+            return windowOrigin(for: opener)
+        }
+        return view.url ?? gateway
+    }
+
+    private func isLocalBlob(_ url: URL, origin: URL? = nil) -> Bool {
         guard url.scheme == "blob", let inner = URL(string: String(url.absoluteString.dropFirst(5))) else { return false }
-        return isSameOrigin(inner)
+        return isSameOrigin(inner, origin ?? gateway)
+    }
+
+    private func openProfileWindow(url: URL, title: String?, profileId: String?) {
+        if isSameOrigin(url, gateway) {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let key = originKey(for: url)
+        if let existing = profileWindows[key] {
+            existing.window.deminiaturize(nil)
+            existing.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let id = profileId ?? profileIDFromURL(url) ?? key
+        let configuration = WKWebViewConfiguration()
+        if #available(macOS 14.0, *) {
+            configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: deterministicUUID(for: "threebot-profile-\(id)"))
+        } else {
+            configuration.websiteDataStore = .default()
+        }
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let profileWebView = WKWebView(frame: .zero, configuration: configuration)
+        profileWebView.navigationDelegate = self
+        profileWebView.uiDelegate = self
+
+        let profileWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        profileWindow.title = title ?? profileTitle(for: url)
+        profileWindow.titleVisibility = .hidden
+        profileWindow.titlebarAppearsTransparent = true
+        profileWindow.titlebarSeparatorStyle = .none
+        profileWindow.contentMinSize = NSSize(width: 360, height: 480)
+        profileWindow.collectionBehavior = [.fullScreenPrimary]
+        profileWindow.isReleasedWhenClosed = false
+        profileWindow.contentView = profileWebView
+        profileWindow.delegate = self
+        profileWindow.cascadeTopLeft(from: NSPoint(x: window.frame.minX + 32, y: window.frame.maxY - 32))
+
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false) ?? URLComponents()
+        components.path = "/"
+        components.query = nil
+        components.fragment = nil
+        let origin = components.url ?? url
+
+        profileWindows[key] = ProfileWindow(id: id, originURL: origin, window: profileWindow, webView: profileWebView)
+        profileWebView.load(URLRequest(url: url))
+        profileWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func disposePopup(_ view: WKWebView) {
-        guard popupViews.removeValue(forKey: ObjectIdentifier(view)) != nil else { return }
+        let id = ObjectIdentifier(view)
+        popupOpeners.removeValue(forKey: id)
+        guard popupViews.removeValue(forKey: id) != nil else { return }
         view.stopLoading()
         view.navigationDelegate = nil
         view.uiDelegate = nil
     }
 
+    private func isAppWebView(_ view: WKWebView) -> Bool {
+        view === webView || profileWindows.values.contains(where: { $0.webView === view })
+    }
+
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
         let popup = popupViews[ObjectIdentifier(view)] != nil
+        let targetView = popupOpeners[ObjectIdentifier(view)] ?? (isAppWebView(view) ? view : webView!)
+        let currentOrigin = windowOrigin(for: targetView)
         let topLevel = action.targetFrame?.isMainFrame ?? true
         let clicked = action.navigationType == .linkActivated || action.navigationType == .formSubmitted
         if !popup && topLevel && clicked { userNavigation = true }
@@ -357,21 +597,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let inlineDocument = !topLevel && ["about:blank", "about:srcdoc"].contains(url.absoluteString)
         if blankPopup || inlineDocument {
             decisionHandler(.allow)
-        } else if isSameOrigin(url) || isLocalBlob(url) {
+        } else if isSameOrigin(url, currentOrigin) || isLocalBlob(url, origin: currentOrigin) {
             // Same-site popup destinations reuse the visible app window.
             if (popup || action.targetFrame == nil) && !action.shouldPerformDownload {
                 decisionHandler(.cancel)
                 if url.path.hasPrefix("/t3/") {
                     // Files (PDFs, images) get their own closable window; the app page stays put.
-                    openDocumentWindow(action.request)
+                    openDocumentWindow(action.request, sourceView: targetView)
                 } else {
                     userNavigation = true
-                    webView.load(action.request)
+                    targetView.load(action.request)
                 }
                 if popup { disposePopup(view) }
             } else {
                 decisionHandler(action.shouldPerformDownload ? .download : .allow)
             }
+        } else if topLevel && isProfileURL(url) {
+            // Open other Threebot profiles in their own dedicated in-app window instead of Safari.
+            decisionHandler(.cancel)
+            openProfileWindow(url: url, title: profileTitle(for: url), profileId: profileIDFromURL(url))
+            if popup { disposePopup(view) }
+            else { userNavigation = false }
         } else if topLevel && (popup || clicked || userNavigation) && ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
             decisionHandler(.cancel)
             NSWorkspace.shared.open(url)
@@ -390,24 +636,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         child.navigationDelegate = self
         child.uiDelegate = self
         popupViews[ObjectIdentifier(child)] = child
+        popupOpeners[ObjectIdentifier(child)] = view
         return child
     }
 
     func webViewDidClose(_ view: WKWebView) { disposePopup(view) }
 
-    // Voice input and voice chat need the microphone; only the Threebot page gets it, and never the camera.
+    // Voice input and voice chat need the microphone; only Threebot pages get it, and never the camera.
     func webView(_ view: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
                  type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
         let port = origin.port == 0 ? (origin.protocol == "https" ? 443 : 80) : origin.port
-        let gatewayPort = gateway.port ?? (gateway.scheme == "https" ? 443 : 80)
-        let sameOrigin = view === webView && origin.protocol == gateway.scheme
-            && unbracketed(origin.host) == unbracketed(gateway.host ?? "") && port == gatewayPort
+        let currentOrigin = windowOrigin(for: view)
+        let originPort = currentOrigin.port ?? (currentOrigin.scheme == "https" ? 443 : 80)
+        let sameOrigin = isAppWebView(view) && origin.protocol == currentOrigin.scheme
+            && unbracketed(origin.host) == unbracketed(currentOrigin.host ?? "") && port == originPort
         decisionHandler(sameOrigin && type == .microphone ? .grant : .deny)
     }
 
-    private func openDocumentWindow(_ request: URLRequest) {
+    private func openDocumentWindow(_ request: URLRequest, sourceView: WKWebView? = nil) {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = webView.configuration.websiteDataStore
+        configuration.websiteDataStore = (sourceView ?? webView).configuration.websiteDataStore
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -421,7 +669,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         document.isReleasedWhenClosed = false
         document.contentView = view
         document.delegate = self
-        document.cascadeTopLeft(from: NSPoint(x: window.frame.minX + 40, y: window.frame.maxY - 40))
+        let anchorWindow = sourceView?.window ?? window!
+        document.cascadeTopLeft(from: NSPoint(x: anchorWindow.frame.minX + 40, y: anchorWindow.frame.maxY - 40))
         documentWindows.append(document)
         view.load(request)
         document.makeKeyAndOrderFront(nil)
@@ -431,21 +680,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard let closing = notification.object as? NSWindow else { return }
         (closing.contentView as? WKWebView)?.stopLoading()
         documentWindows.removeAll { $0 === closing }
+        profileWindows = profileWindows.filter { $0.value.window !== closing }
     }
 
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
-        if view === webView { userNavigation = false }
+        if isAppWebView(view) { userNavigation = false }
     }
 
     func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let currentOrigin = windowOrigin(for: view)
         if response.isForMainFrame, let url = response.response.url,
-           !isSameOrigin(url), !isLocalBlob(url), url.absoluteString != "about:blank" {
+           !isSameOrigin(url, currentOrigin), !isProfileURL(url), !isLocalBlob(url, origin: currentOrigin), url.absoluteString != "about:blank" {
             decisionHandler(.cancel)
             if userNavigation && ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
                 NSWorkspace.shared.open(url)
             }
             userNavigation = false
-            if view !== webView { disposePopup(view) }
+            if !isAppWebView(view) { disposePopup(view) }
             return
         }
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
@@ -457,21 +708,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { handleLoadError(view, error) }
 
     private func handleLoadError(_ view: WKWebView, _ error: Error) {
-        if view !== webView { disposePopup(view); return }
+        if !isAppWebView(view) { disposePopup(view); return }
         userNavigation = false
         let failure = error as NSError
         guard !(failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled),
               !(failure.domain == "WebKitErrorDomain" && failure.code == 102), !showingLoadError else { return }
         showingLoadError = true
+        let targetOrigin = windowOrigin(for: view)
+        let hostWindow = view.window ?? window!
         let alert = NSAlert()
         alert.messageText = "Threebot could not load"
-        alert.informativeText = "The local Threebot service must be running at \(gateway.absoluteString)."
+        alert.informativeText = "The local Threebot service must be running at \(targetOrigin.absoluteString)."
         alert.addButton(withTitle: "Retry")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] result in
+        alert.beginSheetModal(for: hostWindow) { [weak self] result in
             guard let self else { return }
             self.showingLoadError = false
-            if result == .alertFirstButtonReturn { self.webView.load(URLRequest(url: self.gateway)) }
+            if result == .alertFirstButtonReturn { view.load(URLRequest(url: targetOrigin)) }
         }
     }
 
@@ -480,26 +733,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         panel.canChooseFiles = true
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.beginSheetModal(for: window) { result in
+        panel.beginSheetModal(for: view.window ?? window) { result in
             completionHandler(result == .OK ? panel.urls : nil)
         }
     }
 
     // Memory's Forget asks with confirm(); WebKit answers false when the app doesn't.
     func webView(_ view: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        guard view === webView, frame.isMainFrame else { completionHandler(false); return }
+        guard isAppWebView(view), frame.isMainFrame else { completionHandler(false); return }
         let alert = NSAlert()
         alert.messageText = message
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { result in
+        alert.beginSheetModal(for: view.window ?? window) { result in
             completionHandler(result == .alertFirstButtonReturn)
         }
     }
 
     // The existing sidebar uses prompt() when creating a section.
     func webView(_ view: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
-        guard view === webView, frame.isMainFrame else { completionHandler(nil); return }
+        guard isAppWebView(view), frame.isMainFrame else { completionHandler(nil); return }
         let alert = NSAlert()
         alert.messageText = prompt
         let field = NSTextField(string: defaultText ?? "")
@@ -508,7 +761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        alert.beginSheetModal(for: window) { result in
+        alert.beginSheetModal(for: view.window ?? window) { result in
             completionHandler(result == .alertFirstButtonReturn ? field.stringValue : nil)
         }
     }

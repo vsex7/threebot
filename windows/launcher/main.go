@@ -27,12 +27,6 @@ import (
 	"github.com/jchv/go-webview2/webviewloader"
 )
 
-const (
-	appName     = "Threebot"
-	windowTitle = "Threebot"
-	port        = "3780"
-)
-
 var appURL = "http://127.0.0.1:" + port + "/"
 
 // version is injected at build time by windows/launcher/build.ps1 via -X main.version.
@@ -41,18 +35,43 @@ var version = "dev"
 func main() {
 	background := flag.Bool("background", false, "start the gateway at logon without opening a window")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	profileURL := flag.String("profile-url", "", "open a specific profile URL (http://127.0.0.1:<port> or http://<id>.threebot.localhost:<port>)")
+	profileName := flag.String("profile-name", "", "display name for the profile window title")
+	listProfiles := flag.Bool("list-profiles", false, "list available profiles from the running gateway and exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println(version)
 		return
 	}
-	if err := run(*background); err != nil {
+	if *listProfiles {
+		dir, err := fetchProfiles(appURL, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(formatProfilesList(dir))
+		return
+	}
+	if err := run(*background, *profileURL, *profileName); err != nil {
 		fail(err, *background)
 	}
 }
 
-func run(background bool) error {
+func run(background bool, rawProfileURL, profileName string) error {
+	targetURL := appURL
+	targetTitle := windowTitle
+	profileID := ""
+	if strings.TrimSpace(rawProfileURL) != "" {
+		validated, id, err := validateProfileURL(rawProfileURL)
+		if err != nil {
+			return err
+		}
+		targetURL = validated
+		profileID = id
+		targetTitle = profileWindowTitle(profileName, profileID)
+	}
+
 	root, err := exeDir()
 	if err != nil {
 		return err
@@ -61,11 +80,15 @@ func run(background bool) error {
 	home := threebotHome()
 
 	if !background {
-		if bundleUpgrades(root, installDir) {
-			// A newer bundle replaces the installed copy, including the Threebot.exe an open window
-			// is running from: close that window first instead of just focusing it.
-			closeExistingWindow(5 * time.Second)
-		} else if activateExistingWindow() {
+		if profileID == "" {
+			if bundleUpgrades(root, installDir) {
+				// A newer bundle replaces the installed copy, including the Threebot.exe an open window
+				// is running from: close that window first instead of just focusing it.
+				closeExistingWindow(5 * time.Second)
+			} else if activateExistingWindow() {
+				return nil
+			}
+		} else if activateExistingWindowWithTitle(targetTitle) {
 			return nil
 		}
 	}
@@ -94,7 +117,7 @@ func run(background bool) error {
 		logPath := filepath.Join(home, "logs", "gateway.log")
 		return fmt.Errorf("the gateway didn't answer on %s\n\n%s", appURL, diagnostic(logPath))
 	}
-	return openWindow(installDir, home)
+	return openWindow(installDir, targetURL, targetTitle, profileDataDir(home, profileID))
 }
 
 // ---------- where things live ----------
@@ -692,10 +715,13 @@ func applyWindowBranding(pid int, title, icoPath string) {
 // windowArgs builds Chromium flags to run Threebot in standalone app mode with an
 // isolated browser profile and first-run prompts disabled.
 func windowArgs(home string) []string {
-	browserDir := filepath.Join(home, "browser")
+	return windowArgsFor(appURL, profileDataDir(home, ""))
+}
+
+func windowArgsFor(targetURL, dataDir string) []string {
 	return []string{
-		"--app=" + appURL,
-		"--user-data-dir=" + browserDir,
+		"--app=" + targetURL,
+		"--user-data-dir=" + dataDir,
 		"--class=" + appName,
 		"--window-size=1360,900",
 		"--no-first-run",
@@ -707,11 +733,15 @@ func windowArgs(home string) []string {
 
 // existingWindow finds an open Threebot WebView2 window, or returns 0.
 func existingWindow() uintptr {
+	return existingWindowWithTitle(windowTitle)
+}
+
+func existingWindowWithTitle(titleText string) uintptr {
 	class, err := syscall.UTF16PtrFromString(webviewWindowClass)
 	if err != nil {
 		return 0
 	}
-	title, err := syscall.UTF16PtrFromString(windowTitle)
+	title, err := syscall.UTF16PtrFromString(titleText)
 	if err != nil {
 		return 0
 	}
@@ -728,7 +758,11 @@ func existingWindow() uintptr {
 // activateExistingWindow brings an open Threebot window to the front, so a second click on the
 // pinned icon doesn't start a second copy.
 func activateExistingWindow() bool {
-	hwnd := existingWindow()
+	return activateExistingWindowWithTitle(windowTitle)
+}
+
+func activateExistingWindowWithTitle(titleText string) bool {
+	hwnd := existingWindowWithTitle(titleText)
 	if hwnd == 0 {
 		return false
 	}
@@ -768,7 +802,7 @@ func webView2Installed() bool {
 	return err == nil && installed != ""
 }
 
-func openWebView2Window(installDir, home string) (err error) {
+func openWebView2Window(installDir, targetURL, title, dataPath string) (err error) {
 	if !webView2Installed() {
 		return errors.New("the WebView2 runtime isn't installed")
 	}
@@ -782,7 +816,6 @@ func openWebView2Window(installDir, home string) (err error) {
 		procSetCurrentProcessExplicitAppUserModelID.Call(uintptr(unsafe.Pointer(ptr)))
 	}
 
-	dataPath := filepath.Join(home, "browser")
 	_ = os.MkdirAll(dataPath, 0o755)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
@@ -790,7 +823,7 @@ func openWebView2Window(installDir, home string) (err error) {
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
-			Title:  windowTitle,
+			Title:  title,
 			Width:  1360,
 			Height: 900,
 			Center: true,
@@ -800,7 +833,7 @@ func openWebView2Window(installDir, home string) (err error) {
 	if w == nil {
 		// go-webview2 shows its window before embedding the browser and leaves it behind when that
 		// fails; remove it so the fallback window isn't joined by an empty one.
-		if hwnd := existingWindow(); hwnd != 0 {
+		if hwnd := existingWindowWithTitle(title); hwnd != 0 {
 			procDestroyWindow.Call(hwnd)
 		}
 		return errors.New("failed to initialize webview2")
@@ -812,13 +845,13 @@ func openWebView2Window(installDir, home string) (err error) {
 		setWindowIcon(hwnd, iconPath(installDir))
 	}
 
-	w.Navigate(appURL)
+	w.Navigate(targetURL)
 	w.Run()
 	return nil
 }
 
-func openChromiumWindow(installDir, home string) error {
-	args := windowArgs(home)
+func openChromiumWindow(installDir, targetURL, title, dataPath string) error {
+	args := windowArgsFor(targetURL, dataPath)
 	icoPath := iconPath(installDir)
 	for _, exe := range chromiumCandidates() {
 		if !fileExists(exe) {
@@ -829,12 +862,12 @@ func openChromiumWindow(installDir, home string) error {
 		if err := cmd.Start(); err == nil {
 			// Brand the window with Threebot's AppUserModelID and icon, then release the process: the
 			// window outlives this launcher, so Threebot.exe can be updated later.
-			applyWindowBranding(cmd.Process.Pid, windowTitle, icoPath)
+			applyWindowBranding(cmd.Process.Pid, title, icoPath)
 			_ = cmd.Process.Release()
 			return nil
 		}
 	}
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", appURL)
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Start()
 }
@@ -843,11 +876,11 @@ func openChromiumWindow(installDir, home string) error {
 // the embedded WebView2 runtime (Solution B). This gives a native window 100% owned by
 // Threebot.exe, keeping the taskbar icon permanently bound to Threebot and displaying
 // Threebot's jump list. If WebView2 is unavailable, it falls back to Chromium app mode.
-func openWindow(installDir, home string) error {
-	if err := openWebView2Window(installDir, home); err == nil {
+func openWindow(installDir, targetURL, title, dataPath string) error {
+	if err := openWebView2Window(installDir, targetURL, title, dataPath); err == nil {
 		return nil
 	}
-	return openChromiumWindow(installDir, home)
+	return openChromiumWindow(installDir, targetURL, title, dataPath)
 }
 
 func chromiumCandidates() []string {

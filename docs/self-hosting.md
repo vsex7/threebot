@@ -113,21 +113,86 @@ other profiles and keeps their data.
 
 Each profile has its own Bots, rooms, settings, Vault, sign-in and browser storage, its own Threebot
 gateway and its own T3 Code environment. It never gets the default profile's T3 Code token, Vault
-or sessions, and it only opens on this computer: remote access links always open the default
-profile. To add one, open the profile menu, choose **Add profile**, and enter a name and the T3 Code
-environment's URL and access token. You can also give its secrets directory for Bot login secret
-cards.
+or sessions, and by default it only opens on this computer: remote access links open the default
+profile unless you opt in to Tailscale for a profile (below).
 
-**Manage profiles** lets you edit the appearance, open profiles side by side, archive them, and
-restore their data later. **Show on startup** displays the picker in new tabs. The manager also
-shows whether each T3 Code environment and Threebot gateway is available. If a profile's token
-expires, use **Renew T3 Code token**. Threebot checks the environment's identity before accepting
-the token or forwarding requests.
+### Creating and managing profiles
 
-### Setting up a T3 Code environment for a profile
+Open the profile menu and choose **Add profile**:
 
-First run a second T3 Code environment. Give it a different data directory and port, and keep the
-process running while using the additional profile:
+- **Managed local T3 Code (automatic).** When `t3` is installed on the host, Threebot offers a
+  one-click managed mode by default: enter only a profile name (and optional color/avatar), and
+  Threebot provisions `~/.threebot/profiles/<id>/t3-data`, starts and supervises a dedicated local
+  `t3 serve` instance, issues a session token, and wires its secrets directory automatically.
+- **Connect an existing T3 Code environment.** If you prefer to run T3 Code yourself (or when `t3`
+  is not installed on the host), enter the environment's URL, access token, and optional secrets
+  directory.
+
+**Manage profiles** lets you:
+
+- **Edit appearance & connection settings:** change a profile's name, color, and avatar, or update
+  an independent profile's gateway port, T3 Code URL, and T3 secrets directory (`t3SecretsDir`).
+- **Diagnose & restart:** view live status dots in the profile switcher, inspect gateway and
+  managed T3 error diagnostics (including automatic exponential-backoff retry countdowns), or
+  trigger a manual **Restart** for a profile's gateway.
+- **Renew T3 Code token:** replace an expired token without recreating the profile; Threebot checks
+  the environment's identity before accepting the token or forwarding requests.
+- **Archive, restore, and permanently delete:** archive a secondary profile to stop its gateway and
+  keep its data, restore it later, or permanently **Delete** an archived profile (which removes its
+  entry from `profiles.json`, stops any residual process, and deletes `~/.threebot/profiles/<id>`).
+- **Show on startup:** displays the profile picker in new tabs. Opening **Manage profiles** or
+  **Add profile** from a secondary profile opens in a new tab so active drafts are not lost.
+
+### Profile CLI commands
+
+Use `threebot profile` (or `node server/cli.mjs profile` from a source checkout) to manage profiles
+from a terminal:
+
+```sh
+threebot profile list                          # list profiles, URLs, and archive state
+threebot profile status                        # show gateway and T3 connection status
+threebot profile add <id> --name <Name> ...    # register a new profile
+threebot profile archive <id>                  # stop a profile and mark it archived
+threebot profile restore <id>                  # unarchive a profile and start it
+threebot profile remove <id>                   # permanently delete an archived profile
+threebot profile renew-token <id> --t3-token-file <path>
+```
+
+### Opt-in Tailscale remote access per profile
+
+Secondary profiles stay local-only by default. To reach a secondary profile privately from your
+phone or another device on your tailnet, turn on **Allow Tailscale remote access** in the profile's
+settings (or set `THREEBOT_PROFILE_ALLOW_TAILSCALE=1`). Tailscale private access is enabled for that
+profile while public Cloudflare tunnels remain disabled (`403`).
+
+### Profile export and import backups
+
+You can back up and restore individual profiles from **Manage profiles** (or via the gateway API):
+
+- **Export backup:** downloads a `.threebot-profile.json.gz` archive of the profile's data
+  (optionally including the encrypted Vault and `.vault-key`).
+- **Import backup:** upload a `.threebot-profile.json.gz` (or JSON) bundle into a target profile;
+  Threebot verifies the bundle checksum, validates all paths against traversal, restores the data,
+  and reloads the profile's gateway.
+
+### Multi-window desktop profiles (macOS and Windows)
+
+- **macOS (`Threebot.app`):** use the **Profiles** menu in the menu bar (populated from
+  `GET <gateway>/api/profiles`) or click any `*.threebot.localhost:<port>` profile link to open
+  each profile in its own in-app window with an isolated window title and WebKit data store instead
+  of bouncing to Safari.
+- **Windows (`Threebot.exe`):** list available profiles or launch isolated profile windows from the
+  command line, each with its own window title and WebView2 user-data directory (`webview2-<id>`):
+
+  ```bat
+  Threebot.exe --list-profiles
+  Threebot.exe --profile-url http://work.threebot.localhost:4780 --profile-name Work
+  ```
+
+### Setting up an external T3 Code environment for a profile
+
+To run a second external T3 Code environment manually, give it a different data directory and port
+and keep the process running while using the additional profile:
 
 ```sh
 t3 serve --base-dir "$HOME/.t3-research" --host 127.0.0.1 --port 4773 --no-browser
