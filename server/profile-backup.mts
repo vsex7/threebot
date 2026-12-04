@@ -1,6 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 
@@ -30,18 +32,6 @@ export type ProfileBackupBundle = {
   checksum: string;
 };
 
-const EXCLUDED_TOP_LEVEL = new Set([
-  "profiles.json",
-  "profiles.json.lock",
-  "personal-profile.json",
-  "profiles",
-  "t3-token",
-  ".bot-mcp-token",
-  "t3-data",
-  "t3-secrets",
-  "gateway.pid",
-]);
-
 const EXCLUDED_PATHS = new Set([
   "bots/.botapp/session-secret",
   "bots/.botapp/push.json",
@@ -49,18 +39,28 @@ const EXCLUDED_PATHS = new Set([
   "bots/.botapp/machines/t3-mcp.json",
 ]);
 
+const ALLOWED_TOP_LEVEL_FILES = new Set(["vault.enc", ".vault-key"]);
+const SQLITE_DB_PATH = "bots/.botapp/threebot.db";
+const EXCLUDED_SUFFIXES = [".lock", ".tmp", ".db-wal", ".db-shm"] as const;
+
 const BOT_JSON_RE = /^bots\/[^/]+\/\.bot\/bot\.json$/;
 
-function isProtectedRelativePath(relPath: string): boolean {
-  const top = relPath.split("/")[0];
-  return (
-    EXCLUDED_TOP_LEVEL.has(top)
-    || EXCLUDED_PATHS.has(relPath)
-    || relPath.endsWith(".lock")
-    || relPath.endsWith(".tmp")
-    || relPath.endsWith(".db-wal")
-    || relPath.endsWith(".db-shm")
-  );
+function hasExcludedSuffix(relPath: string): boolean {
+  return EXCLUDED_SUFFIXES.some((suffix) => relPath.endsWith(suffix));
+}
+
+function isExcludedBotPath(relPath: string): boolean {
+  if (EXCLUDED_PATHS.has(relPath)) return true;
+  for (const excluded of EXCLUDED_PATHS) {
+    if (relPath.startsWith(`${excluded}/`)) return true;
+  }
+  return false;
+}
+
+function isAllowedBackupPath(relPath: string): boolean {
+  if (hasExcludedSuffix(relPath)) return false;
+  if (ALLOWED_TOP_LEVEL_FILES.has(relPath)) return true;
+  return relPath.startsWith("bots/") && !isExcludedBotPath(relPath);
 }
 
 function sha256Hex(data: Buffer | string): string {
@@ -90,10 +90,26 @@ export function validateBackupRelativePath(relPath: unknown): string {
   if (normalized !== relPath || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) {
     throw new Error(`Unsafe backup path rejected: ${relPath}`);
   }
-  if (isProtectedRelativePath(normalized)) {
-    throw new Error(`Protected profile file cannot be overwritten by backup: ${relPath}`);
+  if (!isAllowedBackupPath(normalized)) {
+    throw new Error(`Protected or disallowed backup path rejected: ${relPath}`);
   }
   return normalized;
+}
+
+async function snapshotSqliteFile(fullPath: string): Promise<Buffer> {
+  const tempFile = path.join(tmpdir(), `threebot-backup-${process.pid}-${randomUUID()}.db`);
+  const escaped = tempFile.replace(/'/g, "''");
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(fullPath, { readOnly: true });
+    db.exec(`VACUUM INTO '${escaped}'`);
+    db.close();
+    db = undefined;
+    return await readFile(tempFile);
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+    await unlink(tempFile).catch(() => {});
+  }
 }
 
 async function collectFiles(
@@ -113,17 +129,38 @@ async function collectFiles(
 
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (isProtectedRelativePath(rel)) continue;
-    if (rel === "vault.enc" && !options.includeVault) continue;
-    if (rel === ".vault-key" && !(options.includeVault && options.includeVaultKey)) continue;
     if (entry.isSymbolicLink()) continue;
-
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const fullPath = path.join(currentDir, entry.name);
+
+    if (!prefix) {
+      if (entry.isDirectory()) {
+        if (entry.name === "bots") {
+          await collectFiles(rootDir, fullPath, rel, options, out);
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (rel === "vault.enc" && !options.includeVault) continue;
+      if (rel === ".vault-key" && !(options.includeVault && options.includeVaultKey)) continue;
+      if (!ALLOWED_TOP_LEVEL_FILES.has(rel)) continue;
+      const data = await readFile(fullPath);
+      out.push({
+        path: rel,
+        encoding: "base64",
+        sha256: sha256Hex(data),
+        content: data.toString("base64"),
+      });
+      continue;
+    }
+
+    if (hasExcludedSuffix(rel) || isExcludedBotPath(rel)) continue;
     if (entry.isDirectory()) {
       await collectFiles(rootDir, fullPath, rel, options, out);
     } else if (entry.isFile()) {
-      const data = await readFile(fullPath);
+      const data = rel === SQLITE_DB_PATH
+        ? await snapshotSqliteFile(fullPath)
+        : await readFile(fullPath);
       out.push({
         path: rel,
         encoding: "base64",
@@ -204,10 +241,12 @@ export async function importProfileBackup({
   profileDir,
   raw,
   resetT3Bindings = true,
+  allowDatabase = true,
 }: {
   profileDir: string;
   raw: Buffer;
   resetT3Bindings?: boolean;
+  allowDatabase?: boolean;
 }): Promise<{ ok: true; restored: string[] }> {
   let jsonBytes = raw;
   if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
@@ -254,6 +293,13 @@ export async function importProfileBackup({
     throw new Error("Backup bundle checksum verification failed");
   }
 
+  if (!allowDatabase && seenPaths.has(SQLITE_DB_PATH)) {
+    throw Object.assign(
+      new Error("Cannot overwrite threebot.db while the Personal gateway is running; import into an additional profile instead"),
+      { status: 409 },
+    );
+  }
+
   await mkdir(profileDir, { recursive: true, mode: 0o700 });
   const restored: string[] = [];
   for (const { relPath, data } of validated) {
@@ -263,6 +309,10 @@ export async function importProfileBackup({
     const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
     try {
       await writeFile(temp, bytes, { flag: "wx", mode: 0o600 });
+      if (relPath === SQLITE_DB_PATH) {
+        await unlink(`${target}-wal`).catch(() => {});
+        await unlink(`${target}-shm`).catch(() => {});
+      }
       await rename(temp, target);
     } finally {
       await unlink(temp).catch(() => {});

@@ -3,16 +3,30 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { request } from "node:http";
+import { request, type IncomingMessage } from "node:http";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import WebSocket from "ws";
 import { startFakeT3 } from "../scripts/fixture-t3.mts";
-import { profileConnections, readProfiles } from "./profiles.mts";
+import { BACKUP_FORMAT, BACKUP_VERSION, type ProfileBackupBundle } from "./profile-backup.mts";
+import {
+  addLocalProfile,
+  addProfile,
+  editProfile,
+  isLocalProfileRequest,
+  profileConnections,
+  readProfiles,
+  removeProfile,
+  startProfileGateways,
+} from "./profiles.mts";
+
+const gzipAsync = promisify(gzip);
 
 const cli = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 
@@ -217,6 +231,10 @@ test("profile CLI and managed gateways isolate settings, bots, rooms, Vault, T3 
 
     assert.equal((await http(personalUrl + "/api/profiles/lab", "PATCH", { name: "Research", color: "green", avatar: "star" })).status, 200);
     assert.equal((await http(labEntry.url + "/api/profiles")).body.entries.find((p: { id: string }) => p.id === "lab").name, "Research");
+    const editWithToken = await http(personalUrl + "/api/profiles/lab", "PATCH", { name: "Research Two", t3Token: "fixture-renewed-2" });
+    assert.equal(editWithToken.status, 200);
+    assert.equal((await readFile(labTokenPath, "utf8")).trim(), "fixture-renewed-2");
+    await waitFor(async () => (await http(labEntry.url + "/api/profiles")).body.entries.find((p: { id: string }) => p.id === "lab").name === "Research Two", "Lab did not reload after combined name+t3Token edit");
     assert.equal((await http(personalUrl + "/api/profiles/lab", "PATCH", { archived: true })).status, 200);
     await waitFor(async () => !(await http(labEntry.url + "/api/health").catch(() => null)), "Archived profile stayed open");
     assert.equal((await http(workUrl + "/api/profiles")).body.entries.find((p: { id: string }) => p.id === "lab").archived, true);
@@ -399,6 +417,38 @@ test("profile CLI and managed gateways isolate settings, bots, rooms, Vault, T3 
     assert.ok(Array.isArray(importRes.body.restored));
     await waitFor(async () => (await http(workUrl + "/api/health")).status === 200, "Work did not reload after import");
 
+    // Personal live import rejects bundles containing threebot.db with HTTP 409.
+    const dbEntryContent = Buffer.from("SQLite format 3\0").toString("base64");
+    const dbSha = await import("node:crypto").then(c => c.createHash("sha256").update(Buffer.from("SQLite format 3\0")).digest("hex"));
+    const dbChecksum = await import("node:crypto").then(c => c.createHash("sha256").update(`bots/.botapp/threebot.db:${dbSha}:${dbEntryContent.length}`).digest("hex"));
+    const dbBundle: ProfileBackupBundle = {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: new Date().toISOString(),
+      profileId: "work",
+      includeVault: false,
+      includeVaultKey: false,
+      files: [{ path: "bots/.botapp/threebot.db", encoding: "base64", sha256: dbSha, content: dbEntryContent }],
+      checksum: dbChecksum,
+    };
+    const dbGz = await gzipAsync(Buffer.from(JSON.stringify(dbBundle)));
+    const personalDbImport = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const target = new URL(personalUrl + "/api/profiles/personal/import");
+      const req = request({
+        hostname: "127.0.0.1", port: target.port, path: target.pathname, method: "POST",
+        headers: { host: target.host, origin: personalUrl, "content-type": "application/gzip" },
+      }, res => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", c => { data += c; });
+        res.on("end", () => resolve({ status: res.statusCode!, body: JSON.parse(data) }));
+      });
+      req.on("error", reject);
+      req.end(dbGz);
+    });
+    assert.equal(personalDbImport.status, 409);
+    assert.match(personalDbImport.body.error, /threebot\.db/);
+
     // P2: Opt-in allowTailscale on secondary profile (unlocks Tailscale access flag while keeping Cloudflare 403).
     assert.equal((await http(workUrl + "/api/access", "GET", undefined, workHeaders)).body.tailscaleAllowed, false);
     assert.equal((await http(personalUrl + "/api/profiles/work", "PATCH", { allowTailscale: true }, { origin: personalUrl })).status, 200);
@@ -478,4 +528,323 @@ if (args[0] === "serve") {
     await stop(gateway);
     await Promise.all([personalOnline ? t3Personal.close() : undefined, t3Work.close(), t3Lab.close()]);
   }
+});
+
+function fakeReq(headers: Record<string, string>, { remoteAddress = "127.0.0.1", localPort = 3782 } = {}): IncomingMessage {
+  return {
+    headers,
+    socket: { remoteAddress, localPort },
+  } as unknown as IncomingMessage;
+}
+
+test("isLocalProfileRequest allows Tailscale Serve forwarded headers on tailnetPort and rejects cf-ray/wrong user/non-tailnet", () => {
+  const tailnetUsers = new Set(["alice@example.com"]);
+  const opts = { allowTailnet: true, tailnetPort: 3783, tailnetUsers };
+
+  assert.equal(
+    isLocalProfileRequest(
+      fakeReq({
+        host: "work.ts.net",
+        "x-forwarded-for": "100.64.0.10",
+        "x-forwarded-host": "work.ts.net",
+        "x-forwarded-proto": "https",
+        "tailscale-user-login": "Alice@example.com",
+      }, { localPort: 3783 }),
+      "work",
+      3782,
+      opts,
+    ),
+    true,
+  );
+
+  // cf-ray is still rejected inside allowTailnet.
+  assert.equal(
+    isLocalProfileRequest(
+      fakeReq({
+        host: "work.ts.net",
+        "x-forwarded-for": "100.64.0.10",
+        "cf-ray": "abc123",
+        "tailscale-user-login": "alice@example.com",
+      }, { localPort: 3783 }),
+      "work",
+      3782,
+      opts,
+    ),
+    false,
+  );
+
+  // Wrong tailnet user or missing login is rejected.
+  assert.equal(
+    isLocalProfileRequest(
+      fakeReq({
+        host: "work.ts.net",
+        "x-forwarded-for": "100.64.0.10",
+        "tailscale-user-login": "bob@example.com",
+      }, { localPort: 3783 }),
+      "work",
+      3782,
+      opts,
+    ),
+    false,
+  );
+
+  // Wrong localPort is rejected even with valid tailscale headers.
+  assert.equal(
+    isLocalProfileRequest(
+      fakeReq({
+        host: "work.threebot.localhost:3782",
+        "x-forwarded-for": "100.64.0.10",
+        "tailscale-user-login": "alice@example.com",
+      }, { localPort: 3782 }),
+      "work",
+      3782,
+      opts,
+    ),
+    false,
+  );
+
+  // Non-tailnet requests still reject x-forwarded-* headers.
+  assert.equal(
+    isLocalProfileRequest(
+      fakeReq({
+        host: "work.threebot.localhost:3782",
+        "x-forwarded-for": "100.64.0.10",
+      }, { localPort: 3782 }),
+      "work",
+      3782,
+      { allowTailnet: false },
+    ),
+    false,
+  );
+});
+
+test("profile port reservation rejects Tailscale +1 collisions in both directions", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "threebot-profile-ports-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const t3Primary = await startFakeT3(root, 0, { environmentId: "env-primary", tokens: ["tok-primary"] });
+  const t3A = await startFakeT3(root, 0, { environmentId: "env-a", tokens: ["tok-a"] });
+  const t3B = await startFakeT3(root, 0, { environmentId: "env-b", tokens: ["tok-b"] });
+  const t3C = await startFakeT3(root, 0, { environmentId: "env-c", tokens: ["tok-c"] });
+  t.after(async () => { await Promise.all([t3Primary.close(), t3A.close(), t3B.close(), t3C.close()]); });
+
+  // Reserve a block of consecutive free ports: base, base+1, base+2, base+3, base+4, base+5.
+  const baseServer = createServer().listen(0, "127.0.0.1");
+  await once(baseServer, "listening");
+  const primaryPort = (baseServer.address() as AddressInfo).port;
+  await new Promise<void>(resolve => baseServer.close(() => resolve()));
+
+  // Use high offset ports to minimize collision chance with ephemeral ports.
+  const p1 = primaryPort + 10;
+  const p2 = primaryPort + 20;
+
+  await addProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-primary",
+    id: "alpha",
+    name: "Alpha",
+    port: p1,
+    t3Url: `http://127.0.0.1:${t3A.port}`,
+    token: "tok-a",
+    allowTailscale: true,
+  });
+
+  // Choosing p1 + 1 for Beta must fail because Alpha reserves p1 + 1 for Tailscale.
+  await assert.rejects(
+    addProfile({
+      home: root,
+      primaryPort,
+      primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+      primaryToken: "tok-primary",
+      id: "beta",
+      name: "Beta",
+      port: p1 + 1,
+      t3Url: `http://127.0.0.1:${t3B.port}`,
+      token: "tok-b",
+    }),
+    /unused profile port/,
+  );
+
+  // Place Beta at p2 (no Tailscale).
+  await addProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-primary",
+    id: "beta",
+    name: "Beta",
+    port: p2,
+    t3Url: `http://127.0.0.1:${t3B.port}`,
+    token: "tok-b",
+  });
+
+  // Vice versa: placing Gamma at p2 - 1 with allowTailscale: true must fail because (p2 - 1) + 1 === p2.
+  await assert.rejects(
+    addProfile({
+      home: root,
+      primaryPort,
+      primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+      primaryToken: "tok-primary",
+      id: "gamma",
+      name: "Gamma",
+      port: p2 - 1,
+      t3Url: `http://127.0.0.1:${t3C.port}`,
+      token: "tok-c",
+      allowTailscale: true,
+    }),
+    /unused profile port/,
+  );
+
+  // editProfile also blocks moving Beta onto p1 + 1 or enabling allowTailscale at p2 - 1.
+  await assert.rejects(
+    editProfile(root, primaryPort, "beta", { port: p1 + 1 }),
+    /unused profile port/,
+  );
+  await assert.rejects(
+    editProfile(root, primaryPort, "alpha", { port: p2 - 1, allowTailscale: true }),
+    /unused profile port/,
+  );
+
+  // addLocalProfile with allowTailscale: true skips primaryPort + 2 if primaryPort + 3 is occupied.
+  const blocker = await addProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-primary",
+    id: "blocker",
+    name: "Blocker",
+    port: primaryPort + 3,
+    t3Url: `http://127.0.0.1:${t3C.port}`,
+    token: "tok-c",
+  });
+  assert.equal(blocker.port, primaryPort + 3);
+  await editProfile(root, primaryPort, "blocker", { archived: true });
+  await removeProfile(root, primaryPort, "blocker");
+
+  // Re-add blocker at primaryPort + 3, then addLocalProfile(allowTailscale: true) for gamma;
+  // candidate primaryPort + 2 has +1 = primaryPort + 3 (taken), so it must NOT pick primaryPort + 2.
+  await addProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-primary",
+    id: "blocker",
+    name: "Blocker",
+    port: primaryPort + 3,
+    t3Url: `http://127.0.0.1:${t3C.port}`,
+    token: "tok-c",
+  });
+  const t3D = await startFakeT3(root, 0, { environmentId: "env-d", tokens: ["tok-d"] });
+  t.after(() => t3D.close());
+  const localTail = await addLocalProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-primary",
+    name: "Gamma Local",
+    color: undefined,
+    avatar: undefined,
+    t3Url: `http://127.0.0.1:${t3D.port}`,
+    token: "tok-d",
+    allowTailscale: true,
+  });
+  assert.notEqual(localTail.port, primaryPort + 2);
+  assert.notEqual(localTail.port, primaryPort + 3);
+  assert.notEqual(localTail.port + 1, primaryPort + 3);
+});
+
+test("editProfile updates t3Token alongside name without changing t3Url", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "threebot-edit-token-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const t3Primary = await startFakeT3(root, 0, { environmentId: "env-p", tokens: ["tok-p"] });
+  const t3Work = await startFakeT3(root, 0, { environmentId: "env-w", tokens: ["tok-old", "tok-new"] });
+  t.after(async () => { await Promise.all([t3Primary.close(), t3Work.close()]); });
+
+  const portRes = await reservePort();
+  const primaryPort = portRes.port;
+  await portRes.close();
+  const workPortRes = await reservePort();
+  const workPort = workPortRes.port;
+  await workPortRes.close();
+
+  await addProfile({
+    home: root,
+    primaryPort,
+    primaryT3Url: `http://127.0.0.1:${t3Primary.port}`,
+    primaryToken: "tok-p",
+    id: "work",
+    name: "Work",
+    port: workPort,
+    t3Url: `http://127.0.0.1:${t3Work.port}`,
+    token: "tok-old",
+  });
+
+  const updated = await editProfile(
+    root,
+    primaryPort,
+    "work",
+    { name: "Renamed", t3Token: "tok-new" },
+    { primaryT3Url: `http://127.0.0.1:${t3Primary.port}`, primaryToken: "tok-p" },
+  );
+  assert.equal(updated?.name, "Renamed");
+  assert.equal(updated?.t3Url, `http://127.0.0.1:${t3Work.port}`);
+  const storedToken = (await readFile(path.join(root, "profiles", "work", "t3-token"), "utf8")).trim();
+  assert.equal(storedToken, "tok-new");
+
+  // Flipping allowTailscale from true to false triggers best-effort Tailscale cleanup and disables access.json tailscale state.
+  await editProfile(root, primaryPort, "work", { allowTailscale: true });
+  const accessDir = path.join(root, "profiles", "work", "bots", ".botapp");
+  await mkdir(accessDir, { recursive: true });
+  await writeFile(
+    path.join(accessDir, "access.json"),
+    JSON.stringify({ tailscale: { enabled: true, port: workPort + 1, httpsPort: 8443, users: ["alice@example.com"] } }),
+  );
+  await editProfile(root, primaryPort, "work", { allowTailscale: false });
+  const savedAccess = JSON.parse(await readFile(path.join(accessDir, "access.json"), "utf8"));
+  assert.equal(savedAccess.tailscale?.enabled, false);
+});
+
+test("startProfileGateways reports missing managed t3 binary in status and stopAndWait resolves cleanly", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "threebot-missing-t3-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const prevPath = process.env.PATH;
+  const prevBin = process.env.THREEBOT_T3_BIN;
+  process.env.PATH = "";
+  process.env.THREEBOT_T3_BIN = path.join(root, "missing-t3");
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevBin === undefined) delete process.env.THREEBOT_T3_BIN;
+    else process.env.THREEBOT_T3_BIN = prevBin;
+  });
+
+  const mgr = startProfileGateways({
+    home: root,
+    profiles: [{
+      id: "managed",
+      name: "Managed",
+      port: 14780,
+      t3Url: "http://127.0.0.1:14781",
+      environmentId: "env-managed",
+      managedT3: true,
+      managedT3Port: 14781,
+    }],
+    primaryPort: 14770,
+    primaryT3Url: "http://127.0.0.1:14771",
+    staticDir: root,
+  });
+  t.after(() => mgr.stop());
+
+  const diag = mgr.status().managed;
+  assert.equal(diag?.gatewayError, "Managed local T3 Code binary (t3) not found on PATH");
+  assert.deepEqual(diag?.managedT3, {
+    running: false,
+    lastError: "Managed local T3 Code binary (t3) not found on PATH",
+  });
+
+  await mgr.stopAndWait("managed");
+  assert.equal(mgr.status().managed, undefined);
 });

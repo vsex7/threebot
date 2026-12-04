@@ -14,6 +14,7 @@ import {
   provisionManagedT3,
   type ManagedT3Status,
 } from "./profile-t3-manager.mts";
+import { createAccessStore, createTailscale, serveOwner } from "./remote-access.mts";
 import { T3Client } from "./t3rpc.mts";
 
 /**
@@ -217,6 +218,45 @@ async function inspectProfileConnection(url: string, token: string, expected?: s
 
 const profileTokenFile = (home: string, id: string) => path.join(profileHome(home, id), "t3-token");
 
+function reservedProfilePorts(
+  profiles: Profile[],
+  primaryPort: number,
+  reservedPorts: number[] = [],
+  excludeId?: string,
+): Set<number> {
+  const ports = new Set<number>([
+    primaryPort,
+    tailnetDefault(primaryPort),
+    ...reservedPorts,
+  ]);
+  for (const other of profiles) {
+    if (other.id === excludeId) continue;
+    ports.add(other.port);
+    if (other.allowTailscale && other.port < 65535) ports.add(other.port + 1);
+    if (typeof other.managedT3Port === "number") ports.add(other.managedT3Port);
+  }
+  return ports;
+}
+
+export async function cleanupProfileTailscale(home: string, id: string): Promise<void> {
+  const store = createAccessStore(path.join(profileHome(home, id), "bots", ".botapp", "access.json"));
+  const state = await store.read();
+  const saved = state.tailscale;
+  if (!saved?.enabled || !saved.httpsPort) return;
+  try {
+    const tailscale = createTailscale();
+    if (tailscale.bin) {
+      const owner = serveOwner(await tailscale.serveConfig(), saved.httpsPort);
+      if (saved.port && owner === `http://127.0.0.1:${saved.port}`) {
+        await tailscale.unserve(saved.httpsPort);
+      }
+    }
+  } catch {
+    // Best-effort cleanup; ignore when tailscale is absent or not running.
+  }
+  await store.update({ tailscale: { ...saved, enabled: false } }).catch(() => {});
+}
+
 export async function profileConnections({
   home, profiles, current, t3Url, token, gatewayStatus,
 }: {
@@ -305,9 +345,10 @@ export async function renewProfileToken(home: string, primaryPort: number, id: s
 
 export async function addProfile({
   home, primaryPort, primaryT3Url, primaryT3SecretsDir = defaultT3SecretsDir(), primaryToken,
-  id, name, port, t3Url, token, t3SecretsDir, color, avatar, managedT3, managedT3Port, allowTailscale,
+  reservedPorts = [], id, name, port, t3Url, token, t3SecretsDir, color, avatar, managedT3, managedT3Port, allowTailscale,
 }: {
   home: string; primaryPort: number; primaryT3Url: string; primaryT3SecretsDir?: string; primaryToken?: string;
+  reservedPorts?: number[];
   id: string; name: string; port: number; t3Url: string; token: string; t3SecretsDir?: string;
   color?: unknown; avatar?: unknown; managedT3?: boolean; managedT3Port?: number; allowTailscale?: boolean;
 }) {
@@ -325,8 +366,12 @@ export async function addProfile({
   } else {
     assertNoSecretsOverlap(home, path.join(profileHome(home, id), "t3-secrets"), primaryT3SecretsDir, existing);
   }
-  if (!Number.isInteger(port) || port < 1024 || port > 65535 || primaryPort === port || tailnetDefault(primaryPort) === port || existing.some(p => p.port === port)) {
+  const reserved = reservedProfilePorts(existing, primaryPort, reservedPorts);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || reserved.has(port) || port === managedT3Port) {
     throw new Error("Choose an unused profile port between 1024 and 65535");
+  }
+  if (allowTailscale && (port + 1 > 65535 || reserved.has(port + 1) || port + 1 === managedT3Port)) {
+    throw new Error("Choose an unused profile port between 1024 and 65535 (Tailscale requires port + 1)");
   }
   const [personalEnvironment, targetEnvironment] = await Promise.all([
     managedT3 ? environmentId(normalizeT3Url(primaryT3Url)).catch(() => null) : environmentId(normalizeT3Url(primaryT3Url)),
@@ -341,7 +386,11 @@ export async function addProfile({
   finally { client.close(); }
 
   return updateProfiles(home, primaryPort, async (latest, save) => {
-    if (latest.some(p => p.id === id || p.port === port || p.environmentId === targetEnvironment || p.t3Url === t3Url)) {
+    const latestReserved = reservedProfilePorts(latest, primaryPort, reservedPorts);
+    if (latest.some(p => p.id === id || p.environmentId === targetEnvironment || p.t3Url === t3Url)
+      || latestReserved.has(port)
+      || port === managedT3Port
+      || (allowTailscale && (port + 1 > 65535 || latestReserved.has(port + 1) || port + 1 === managedT3Port))) {
       throw new Error("That profile ID, port, or T3 environment is already in use");
     }
     const candidateSecrets = t3SecretsDir ?? path.join(profileHome(home, id), "t3-secrets");
@@ -431,10 +480,22 @@ export async function editProfile(
 ) {
   const { primaryT3Url, primaryT3SecretsDir = defaultT3SecretsDir(), primaryToken, reservedPorts = [] } = context;
 
-  // Validate pre-lock async T3 connection changes if t3Url is being updated.
+  // Validate pre-lock async T3 connection / token changes.
   let nextT3Url: string | undefined;
   let nextEnvironmentId: string | undefined;
   let nextToken: string | undefined;
+  let checkedExistingConnection: { t3Url: string; environmentId: string } | undefined;
+
+  if (patch.t3Token !== undefined) {
+    if (id === primary.id) throw new Error("Cannot edit connection settings on the default profile");
+    if (typeof patch.t3Token !== "string" || !patch.t3Token.trim() || /\s/.test(patch.t3Token.trim())) {
+      throw new Error("Enter one T3 Code access token");
+    }
+    nextToken = patch.t3Token.trim();
+    if (primaryToken && nextToken === primaryToken.trim()) {
+      throw new Error("Use a token from this profile's own T3 Code environment");
+    }
+  }
 
   if (patch.t3Url !== undefined) {
     if (id === primary.id) throw new Error("Cannot edit connection settings on the default profile");
@@ -452,14 +513,7 @@ export async function editProfile(
     }
     nextEnvironmentId = targetEnv;
 
-    if (patch.t3Token !== undefined) {
-      if (typeof patch.t3Token !== "string" || !patch.t3Token.trim() || /\s/.test(patch.t3Token.trim())) {
-        throw new Error("Enter one T3 Code access token");
-      }
-      nextToken = patch.t3Token.trim();
-      if (primaryToken && nextToken === primaryToken.trim()) {
-        throw new Error("Use a token from this profile's own T3 Code environment");
-      }
+    if (nextToken) {
       const client = new T3Client({
         baseUrl: nextT3Url,
         token: nextToken,
@@ -470,15 +524,28 @@ export async function editProfile(
       catch { throw new Error("Could not sign in to the T3 Code environment. Check its URL and token"); }
       finally { client.close(); }
     }
-  } else if (patch.t3Token !== undefined) {
-    throw new Error("Renew the T3 Code token separately");
+  } else if (nextToken) {
+    const existing = readProfiles(home, primaryPort).find(p => p.id === id);
+    if (!existing) throw new Error("Choose an additional profile to edit");
+    if (existing.managedT3) throw new Error("Managed T3 connection settings are automatic");
+    checkedExistingConnection = { t3Url: existing.t3Url, environmentId: existing.environmentId };
+    const client = new T3Client({
+      baseUrl: existing.t3Url,
+      token: nextToken,
+      clientLabel: "threebot profile edit",
+      beforeRequest: createProfileT3Guard(existing.t3Url, existing.environmentId),
+    });
+    try { await client.connect(); }
+    catch { throw new Error("Could not sign in to the T3 Code environment. Check its URL and token"); }
+    finally { client.close(); }
   }
 
-  return updateProfiles(home, primaryPort, async (profiles, save) => {
+  let flippedTailscaleOff = false;
+  const result = await updateProfiles(home, primaryPort, async (profiles, save) => {
     if (id === primary.id) {
       if (patch.archived !== undefined) throw new Error("The default profile stays available");
       if (patch.allowTailscale !== undefined) throw new Error("Use Remote Access settings for the default profile");
-      if (patch.port !== undefined || patch.t3Url !== undefined || patch.t3SecretsDir !== undefined) {
+      if (patch.port !== undefined || patch.t3Url !== undefined || patch.t3SecretsDir !== undefined || patch.t3Token !== undefined) {
         throw new Error("Cannot edit connection settings on the default profile");
       }
       const current = personalProfile(home);
@@ -502,20 +569,29 @@ export async function editProfile(
     if (patch.allowTailscale !== undefined && typeof patch.allowTailscale !== "boolean") {
       throw new Error("Invalid allowTailscale flag");
     }
-    if (profile.managedT3 && (patch.t3Url !== undefined || patch.t3SecretsDir !== undefined)) {
+    if (profile.managedT3 && (patch.t3Url !== undefined || patch.t3SecretsDir !== undefined || patch.t3Token !== undefined)) {
       throw new Error("Managed T3 connection settings are automatic");
     }
+    if (checkedExistingConnection && (profile.t3Url !== checkedExistingConnection.t3Url || profile.environmentId !== checkedExistingConnection.environmentId)) {
+      throw new Error("The profile connection changed. Try again");
+    }
 
+    const nextAllowTailscale = patch.allowTailscale !== undefined ? (patch.allowTailscale as boolean) : Boolean(profile.allowTailscale);
+    const reserved = reservedProfilePorts(profiles, primaryPort, reservedPorts, id);
     let nextPort = profile.port;
     if (patch.port !== undefined) {
       if (typeof patch.port !== "number" || !Number.isInteger(patch.port) || patch.port < 1024 || patch.port > 65535) {
         throw new Error("Choose a profile port between 1024 and 65535");
       }
-      if (patch.port === primaryPort || patch.port === tailnetDefault(primaryPort) || reservedPorts.includes(patch.port)
-        || profiles.some(p => p.id !== id && p.port === patch.port)) {
+      if (reserved.has(patch.port) || patch.port === profile.managedT3Port) {
         throw new Error("Choose an unused profile port between 1024 and 65535");
       }
       nextPort = patch.port;
+    }
+    if (nextAllowTailscale && (patch.port !== undefined || patch.allowTailscale === true)) {
+      if (nextPort + 1 > 65535 || reserved.has(nextPort + 1) || nextPort + 1 === profile.managedT3Port) {
+        throw new Error("Choose an unused profile port between 1024 and 65535 (Tailscale requires port + 1)");
+      }
     }
 
     if (nextT3Url && nextEnvironmentId) {
@@ -554,8 +630,13 @@ export async function editProfile(
     else delete updated.t3SecretsDir;
 
     await save(profiles.map(p => p.id === id ? updated : p));
+    flippedTailscaleOff = Boolean(profile.allowTailscale) && patch.allowTailscale === false;
     return updated;
   });
+  if (flippedTailscaleOff) {
+    await cleanupProfileTailscale(home, id);
+  }
+  return result;
 }
 
 export async function removeProfile(home: string, primaryPort: number, id: string): Promise<Profile> {
@@ -567,11 +648,12 @@ export async function removeProfile(home: string, primaryPort: number, id: strin
     await save(profiles.filter(p => p.id !== id));
     return target;
   });
+  await cleanupProfileTailscale(home, id);
   await rm(profileHome(home, id), { recursive: true, force: true });
   return removed;
 }
 
-async function pickProfilePort(primaryPort: number, avoidPorts: Set<number>): Promise<number> {
+async function pickProfilePort(primaryPort: number, avoidPorts: Set<number>, requireNextPort = false): Promise<number> {
   const canBind = (port: number) => new Promise<boolean>((resolve, reject) => {
     const probe = createServer();
     probe.once("error", (error: NodeJS.ErrnoException) => {
@@ -582,20 +664,32 @@ async function pickProfilePort(primaryPort: number, avoidPorts: Set<number>): Pr
       probe.close(error => error ? reject(error) : resolve(true));
     });
   });
+  const usable = async (port: number) => {
+    if (port > 65535 || avoidPorts.has(port)) return false;
+    if (requireNextPort && (port + 1 > 65535 || avoidPorts.has(port + 1))) return false;
+    if (!(await canBind(port))) return false;
+    if (requireNextPort && !(await canBind(port + 1))) return false;
+    return true;
+  };
   let candidate = primaryPort + 1;
   for (let tried = 0; tried < 200; tried++, candidate++) {
     if (candidate > 65535) candidate = 3781;
-    if (avoidPorts.has(candidate)) continue;
-    if (await canBind(candidate)) return candidate;
+    if (await usable(candidate)) return candidate;
   }
-  return new Promise<number>((resolve, reject) => {
-    const probe = createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const port = (probe.address() as AddressInfo).port;
-      probe.close(error => error ? reject(error) : resolve(port));
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const picked = (probe.address() as AddressInfo).port;
+        probe.close(error => error ? reject(error) : resolve(picked));
+      });
     });
-  });
+    if (!avoidPorts.has(port) && (!requireNextPort || (port + 1 <= 65535 && !avoidPorts.has(port + 1) && await canBind(port + 1)))) {
+      return port;
+    }
+  }
+  throw new Error("Could not find an available profile port");
 }
 
 export async function addLocalProfile({
@@ -617,13 +711,7 @@ export async function addLocalProfile({
   let id = prefix;
   for (let n = 2; existing.some(p => p.id === id) || existsSync(profileHome(home, id)); n++) id = `${prefix}-${n}`;
 
-  const avoidPorts = new Set<number>([
-    primaryPort,
-    tailnetDefault(primaryPort),
-    ...reservedPorts,
-    ...existing.map(p => p.port),
-    ...existing.map(p => p.managedT3Port).filter((p): p is number => typeof p === "number"),
-  ]);
+  const avoidPorts = reservedProfilePorts(existing, primaryPort, reservedPorts);
   try {
     const parsedPrimary = Number(new URL(primaryT3Url).port);
     if (Number.isInteger(parsedPrimary) && parsedPrimary > 0) avoidPorts.add(parsedPrimary);
@@ -632,8 +720,9 @@ export async function addLocalProfile({
   if (managedT3) {
     const t3Bin = findT3Binary();
     if (!t3Bin) throw new Error("Managed local T3 Code is not available (t3 binary not found)");
-    const port = await pickProfilePort(primaryPort, avoidPorts);
+    const port = await pickProfilePort(primaryPort, avoidPorts, Boolean(allowTailscale));
     avoidPorts.add(port);
+    if (allowTailscale) avoidPorts.add(port + 1);
     const t3Port = await pickManagedT3Port(avoidPorts);
     const provisioned = await provisionManagedT3({
       t3Bin,
@@ -644,7 +733,7 @@ export async function addLocalProfile({
     });
     try {
       return await addProfile({
-        home, primaryPort, primaryT3Url, primaryT3SecretsDir, primaryToken,
+        home, primaryPort, primaryT3Url, primaryT3SecretsDir, primaryToken, reservedPorts,
         id, ...style, port,
         t3Url: provisioned.t3Url,
         token: provisioned.token,
@@ -671,9 +760,9 @@ export async function addLocalProfile({
     const parsedPort = Number(url.port);
     if (Number.isInteger(parsedPort) && parsedPort > 0) avoidPorts.add(parsedPort);
   } catch { /* ignore */ }
-  const port = await pickProfilePort(primaryPort, avoidPorts);
+  const port = await pickProfilePort(primaryPort, avoidPorts, Boolean(allowTailscale));
   return addProfile({
-    home, primaryPort, primaryT3Url, primaryT3SecretsDir, primaryToken,
+    home, primaryPort, primaryT3Url, primaryT3SecretsDir, primaryToken, reservedPorts,
     id, ...style, port, ...connection, allowTailscale: Boolean(allowTailscale),
   });
 }
@@ -698,14 +787,15 @@ export function isLocalProfileRequest(
   const address = req.socket.remoteAddress;
   const loopbackHosts = [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
   if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address ?? "")) return false;
-  if (["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-ray"].some(key => key in req.headers)) {
-    return false;
-  }
   if (allowTailnet && tailnetPort > 0 && req.socket.localPort === tailnetPort) {
+    if ("cf-ray" in req.headers) return false;
     const tsUser = String(req.headers["tailscale-user-login"] ?? "").trim().toLowerCase();
     if (!tsUser) return false;
     if (tailnetUsers && tailnetUsers.size > 0 && !tailnetUsers.has(tsUser)) return false;
     return true;
+  }
+  if (["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-ray"].some(key => key in req.headers)) {
+    return false;
   }
   if ("tailscale-user-login" in req.headers) return false;
   return id === primary.id
@@ -908,6 +998,7 @@ export function startProfileGateways({ home, profiles, primaryPort, primaryT3Url
     for (const profile of active) {
       if (running.has(profile.id)) continue;
       let t3Supervisor: ReturnType<typeof createManagedT3Supervisor> | undefined;
+      let lastError: string | null = null;
       if (profile.managedT3 && profile.managedT3Port) {
         const t3Bin = findT3Binary();
         if (t3Bin) {
@@ -919,17 +1010,19 @@ export function startProfileGateways({ home, profiles, primaryPort, primaryT3Url
             secretsDir: effectiveSecretsDir(home, profile),
           });
           t3Supervisor.start();
+        } else {
+          lastError = "Managed local T3 Code binary (t3) not found on PATH";
         }
       }
       const entry: Entry = {
         profile,
         failures: 0,
-        lastError: null,
+        lastError,
         nextRetryAt: null,
         t3: t3Supervisor,
       };
       running.set(profile.id, entry);
-      void start(entry);
+      if (!lastError) void start(entry);
     }
   }
 
@@ -955,7 +1048,23 @@ export function startProfileGateways({ home, profiles, primaryPort, primaryT3Url
     clearEntryTimers(entry);
     entry.failures = 0;
     entry.lastError = null;
-    entry.t3?.restart();
+    if (!entry.t3 && entry.profile.managedT3 && entry.profile.managedT3Port) {
+      const t3Bin = findT3Binary();
+      if (!t3Bin) {
+        entry.lastError = "Managed local T3 Code binary (t3) not found on PATH";
+        return;
+      }
+      entry.t3 = createManagedT3Supervisor({
+        t3Bin,
+        profileId: entry.profile.id,
+        profileDir: profileHome(home, entry.profile.id),
+        port: entry.profile.managedT3Port,
+        secretsDir: effectiveSecretsDir(home, entry.profile),
+      });
+      entry.t3.start();
+    } else {
+      entry.t3?.restart();
+    }
     if (entry.child) {
       entry.restart = true;
       if (entry.child.connected) entry.child.disconnect();
@@ -972,11 +1081,22 @@ export function startProfileGateways({ home, profiles, primaryPort, primaryT3Url
       out[id] = {
         gatewayError: entry.lastError,
         retryInMs: entry.nextRetryAt !== null ? Math.max(0, entry.nextRetryAt - now) : null,
-        ...(entry.t3 ? { managedT3: entry.t3.status() } : {}),
+        ...(entry.t3
+          ? { managedT3: entry.t3.status() }
+          : entry.profile.managedT3
+            ? { managedT3: { running: false, lastError: entry.lastError } }
+            : {}),
       };
     }
     return out;
   }
 
-  return { sync, reload, restart, status, stop: () => { stopped = true; sync([]); } };
+  async function stopAndWait(id: string): Promise<void> {
+    const entry = running.get(id);
+    if (entry) stopEntry(id, entry);
+    const pending = stopping.get(id);
+    if (pending) await pending;
+  }
+
+  return { sync, reload, restart, status, stopAndWait, stop: () => { stopped = true; sync([]); } };
 }

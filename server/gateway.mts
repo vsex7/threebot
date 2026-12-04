@@ -1632,10 +1632,23 @@ const server = http.createServer(async (req, res) => {
           if (!target) return send(res, 404, { error: "Profile not found" });
           const targetDir = id === "personal" ? profileRoot : profileHome(profileRoot, id);
           const raw = await readRaw(req, MAX_BACKUP_UNCOMPRESSED_BYTES);
-          const result = await importProfileBackup({ profileDir: targetDir, raw });
-          await syncProfileGateways();
-          if (id !== "personal") managedProfiles?.reload(id);
-          return send(res, 200, result, { "cache-control": "no-store" });
+          if (id === "personal") {
+            let result;
+            try {
+              result = await importProfileBackup({ profileDir: targetDir, raw, allowDatabase: false });
+            } catch (error) {
+              const status = (error as { status?: number })?.status === 409 ? 409 : 400;
+              return send(res, status, { error: error instanceof Error ? error.message : "Couldn't import profile backup" });
+            }
+            return send(res, 200, result, { "cache-control": "no-store" });
+          }
+          await managedProfiles?.stopAndWait(id);
+          try {
+            const result = await importProfileBackup({ profileDir: targetDir, raw });
+            return send(res, 200, result, { "cache-control": "no-store" });
+          } finally {
+            await syncProfileGateways();
+          }
         }
         if (id && !subAction && req.method === "PATCH") {
           requireJson(req);
@@ -1657,11 +1670,16 @@ const server = http.createServer(async (req, res) => {
             reservedPorts: exposure.tailnetPort ? [exposure.tailnetPort] : [],
           });
           await syncProfileGateways();
+          if (t3Token !== undefined) managedProfiles?.reload(id);
           return send(res, 200, directory(), { "cache-control": "no-store" });
         }
         if (id && !subAction && req.method === "DELETE") {
-          await removeProfile(profileRoot, cfg.port, id);
-          await syncProfileGateways();
+          await managedProfiles?.stopAndWait(id);
+          try {
+            await removeProfile(profileRoot, cfg.port, id);
+          } finally {
+            await syncProfileGateways();
+          }
           return send(res, 200, directory(), { "cache-control": "no-store" });
         }
         return send(res, 405, { error: "Method not allowed" });
