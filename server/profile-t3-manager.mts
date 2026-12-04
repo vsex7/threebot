@@ -1,15 +1,15 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { run } from "./release.mts";
+import { findOnPath } from "./remote-access.mts";
 
 const BACKOFF_MS = [5_000, 10_000, 30_000, 60_000] as const;
 const HEALTHY_RESET_MS = 30_000;
+const quoteCmdToken = (value: string) => `"${String(value).replace(/"/g, '""')}"`;
 
 export type ManagedT3Status = {
   running: boolean;
@@ -22,17 +22,13 @@ export function findT3Binary(env: NodeJS.ProcessEnv = process.env): string | nul
   if (override) {
     if (existsSync(override)) return override;
     if (!override.includes(path.sep) && !override.includes("/")) {
-      const fromPath = searchPath(override, env.PATH);
-      if (fromPath) return fromPath;
+      return findOnPath(override, env.PATH ?? "");
     }
     return null;
   }
 
-  const names = process.platform === "win32" ? ["t3.exe", "t3.cmd", "t3"] : ["t3"];
-  for (const name of names) {
-    const found = searchPath(name, env.PATH);
-    if (found) return found;
-  }
+  const fromPath = findOnPath("t3", env.PATH ?? "");
+  if (fromPath) return fromPath;
 
   const home = env.HOME || env.USERPROFILE || homedir();
   const candidates = [
@@ -46,19 +42,21 @@ export function findT3Binary(env: NodeJS.ProcessEnv = process.env): string | nul
   return null;
 }
 
-function searchPath(binaryName: string, pathEnv?: string): string | null {
-  if (!pathEnv) return null;
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, binaryName);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-function spawnCommand(t3Bin: string, args: string[]): { command: string; args: string[] } {
+export function spawnCommand(
+  t3Bin: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
   if (/\.(?:mjs|cjs|js|mts)$/i.test(t3Bin)) {
     return { command: process.execPath, args: [t3Bin, ...args] };
+  }
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(t3Bin)) {
+    const line = `"${[t3Bin, ...args].map(quoteCmdToken).join(" ")}"`;
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", line],
+      windowsVerbatimArguments: true,
+    };
   }
   return { command: t3Bin, args };
 }
@@ -161,7 +159,7 @@ function parseIssuedToken(stdout: string): string {
 }
 
 /**
- * Provision a new managed local T3 Code environment under `profileDir/t3-data` and `profileDir/t3-secrets`,
+ * Provision a new managed local T3 Code environment under `profileDir/t3-data`,
  * issue an access token via `t3 auth session issue`, and return its connection details.
  * Call `stop()` before handing off to `createManagedT3Supervisor` so the port is freed cleanly.
  */
@@ -170,11 +168,13 @@ export async function provisionManagedT3({
   profileDir,
   port,
   avoidPorts,
+  label = "Threebot Managed",
 }: {
   t3Bin: string;
   profileDir: string;
   port?: number;
   avoidPorts?: Set<number>;
+  label?: string;
 }): Promise<{
   port: number;
   t3Url: string;
@@ -185,7 +185,7 @@ export async function provisionManagedT3({
   stop: () => Promise<void>;
 }> {
   const dataDir = path.join(profileDir, "t3-data");
-  const secretsDir = path.join(profileDir, "t3-secrets");
+  const secretsDir = path.join(dataDir, "userdata", "secrets", "files");
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   await mkdir(secretsDir, { recursive: true, mode: 0o700 });
 
@@ -193,17 +193,15 @@ export async function provisionManagedT3({
   const t3Url = `http://127.0.0.1:${t3Port}`;
   const serveCmd = spawnCommand(t3Bin, [
     "serve",
+    "--base-dir", dataDir,
     "--host", "127.0.0.1",
     "--port", String(t3Port),
-    "--data-dir", dataDir,
+    "--no-browser",
   ]);
   const child = spawn(serveCmd.command, serveCmd.args, {
     stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      T3_DATA_DIR: dataDir,
-      T3_SECRETS_DIR: secretsDir,
-    },
+    windowsVerbatimArguments: Boolean(serveCmd.windowsVerbatimArguments),
+    env: process.env,
   });
 
   let stderrTail = "";
@@ -215,16 +213,15 @@ export async function provisionManagedT3({
     const environmentId = await waitForT3Environment(t3Url, child);
     const issueCmd = spawnCommand(t3Bin, [
       "auth", "session", "issue",
-      "--data-dir", dataDir,
-      "--url", t3Url,
+      "--base-dir", dataDir,
+      "--label", label,
+      "--ttl", "365d",
+      "--token-only",
     ]);
-    const { stdout } = await execFileAsync(issueCmd.command, issueCmd.args, {
-      env: {
-        ...process.env,
-        T3_DATA_DIR: dataDir,
-        T3_SECRETS_DIR: secretsDir,
-      },
+    const stdout = await run(issueCmd.command, issueCmd.args, {
+      env: process.env,
       timeout: 10_000,
+      ...(issueCmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     const token = parseIssuedToken(stdout);
     return {
@@ -264,7 +261,7 @@ export function createManagedT3Supervisor({
   onReady?: () => void;
 }) {
   const dataDir = path.join(profileDir, "t3-data");
-  const resolvedSecretsDir = secretsDir ?? path.join(profileDir, "t3-secrets");
+  const resolvedSecretsDir = secretsDir ?? path.join(dataDir, "userdata", "secrets", "files");
   const t3Url = `http://127.0.0.1:${port}`;
   let child: ChildProcess | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -303,17 +300,15 @@ export function createManagedT3Supervisor({
 
       const cmd = spawnCommand(t3Bin, [
         "serve",
+        "--base-dir", dataDir,
         "--host", "127.0.0.1",
         "--port", String(port),
-        "--data-dir", dataDir,
+        "--no-browser",
       ]);
       const proc = spawn(cmd.command, cmd.args, {
         stdio: ["ignore", "inherit", "inherit"],
-        env: {
-          ...process.env,
-          T3_DATA_DIR: dataDir,
-          T3_SECRETS_DIR: resolvedSecretsDir,
-        },
+        windowsVerbatimArguments: Boolean(cmd.windowsVerbatimArguments),
+        env: process.env,
       });
       child = proc;
 

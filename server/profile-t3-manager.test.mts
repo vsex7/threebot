@@ -9,13 +9,14 @@ import {
   findT3Binary,
   pickManagedT3Port,
   provisionManagedT3,
+  spawnCommand,
 } from "./profile-t3-manager.mts";
 
 async function writeFakeT3Script(dir: string, { environmentId = "managed-test-env", token = "managed-token-123" } = {}) {
   const scriptPath = path.join(dir, "fake-t3.mjs");
   const source = `#!/usr/bin/env node
 import http from "node:http";
-import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
@@ -23,13 +24,21 @@ function flag(name) {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : undefined;
 }
+if (args.includes("--data-dir") || args.includes("--url")) {
+  console.error("unexpected legacy flag:", args.join(" "));
+  process.exit(2);
+}
 
 if (args[0] === "serve") {
   const port = Number(flag("--port") || 4774);
   const host = flag("--host") || "127.0.0.1";
-  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
-  mkdirSync(dataDir, { recursive: true });
-  writeFileSync(path.join(dataDir, "started"), String(process.pid));
+  const baseDir = flag("--base-dir");
+  if (!baseDir || !args.includes("--no-browser")) {
+    console.error("serve requires --base-dir and --no-browser:", args.join(" "));
+    process.exit(2);
+  }
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(path.join(baseDir, "started"), String(process.pid));
 
   const server = http.createServer((req, res) => {
     if (req.url === "/.well-known/t3/environment") {
@@ -53,9 +62,10 @@ if (args[0] === "serve") {
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 } else if (args[0] === "auth" && args[1] === "session" && args[2] === "issue") {
-  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
-  if (!dataDir || !existsSync(dataDir)) {
-    console.error("missing data-dir");
+  const baseDir = flag("--base-dir");
+  const ttl = flag("--ttl");
+  if (!baseDir || !existsSync(baseDir) || !ttl || !args.includes("--token-only")) {
+    console.error("auth session issue requires --base-dir, --ttl, and --token-only:", args.join(" "));
     process.exit(1);
   }
   console.log(${JSON.stringify(token)});
@@ -102,7 +112,7 @@ test("provisionManagedT3 creates directories, starts t3 serve, and issues a work
     assert.equal(provisioned.environmentId, "env-managed-1");
     assert.equal(provisioned.token, "tok-managed-1");
     assert.equal(provisioned.dataDir, path.join(profileDir, "t3-data"));
-    assert.equal(provisioned.secretsDir, path.join(profileDir, "t3-secrets"));
+    assert.equal(provisioned.secretsDir, path.join(profileDir, "t3-data", "userdata", "secrets", "files"));
     assert.equal(provisioned.t3Url, `http://127.0.0.1:${provisioned.port}`);
 
     const sessionRes = await fetch(`${provisioned.t3Url}/api/auth/session`, {
@@ -152,4 +162,12 @@ test("createManagedT3Supervisor starts, restarts, and stops managed t3 serve", a
 
   await supervisor.stop();
   assert.equal(supervisor.status().running, false);
+});
+
+test("spawnCommand wraps Windows .cmd/.bat shims via cmd.exe with quoted arguments", () => {
+  const cmd = spawnCommand("C:\\Users\\Test User\\bin\\t3.cmd", ["serve", "--base-dir", "C:\\My Data\\t3-data"], "win32");
+  assert.match(cmd.command, /cmd\.exe$/i);
+  assert.equal(cmd.windowsVerbatimArguments, true);
+  assert.deepEqual(cmd.args.slice(0, 3), ["/d", "/s", "/c"]);
+  assert.equal(cmd.args[3], '""C:\\Users\\Test User\\bin\\t3.cmd" "serve" "--base-dir" "C:\\My Data\\t3-data""');
 });

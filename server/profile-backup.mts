@@ -42,6 +42,27 @@ const EXCLUDED_TOP_LEVEL = new Set([
   "gateway.pid",
 ]);
 
+const EXCLUDED_PATHS = new Set([
+  "bots/.botapp/session-secret",
+  "bots/.botapp/push.json",
+  "bots/.botapp/access.json",
+  "bots/.botapp/machines/t3-mcp.json",
+]);
+
+const BOT_JSON_RE = /^bots\/[^/]+\/\.bot\/bot\.json$/;
+
+function isProtectedRelativePath(relPath: string): boolean {
+  const top = relPath.split("/")[0];
+  return (
+    EXCLUDED_TOP_LEVEL.has(top)
+    || EXCLUDED_PATHS.has(relPath)
+    || relPath.endsWith(".lock")
+    || relPath.endsWith(".tmp")
+    || relPath.endsWith(".db-wal")
+    || relPath.endsWith(".db-shm")
+  );
+}
+
 function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -69,8 +90,7 @@ export function validateBackupRelativePath(relPath: unknown): string {
   if (normalized !== relPath || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) {
     throw new Error(`Unsafe backup path rejected: ${relPath}`);
   }
-  const top = segments[0];
-  if (EXCLUDED_TOP_LEVEL.has(top) || relPath.endsWith(".lock") || relPath.endsWith(".tmp")) {
+  if (isProtectedRelativePath(normalized)) {
     throw new Error(`Protected profile file cannot be overwritten by backup: ${relPath}`);
   }
   return normalized;
@@ -94,9 +114,7 @@ async function collectFiles(
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const top = rel.split("/")[0];
-    if (EXCLUDED_TOP_LEVEL.has(top)) continue;
-    if (entry.name.endsWith(".lock") || entry.name.endsWith(".tmp")) continue;
+    if (isProtectedRelativePath(rel)) continue;
     if (rel === "vault.enc" && !options.includeVault) continue;
     if (rel === ".vault-key" && !(options.includeVault && options.includeVaultKey)) continue;
     if (entry.isSymbolicLink()) continue;
@@ -168,12 +186,28 @@ async function assertNoSymlinkEscape(baseDir: string, relPath: string): Promise<
   return target;
 }
 
+function sanitizeBotJson(data: Buffer): Buffer {
+  try {
+    const parsed = JSON.parse(data.toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return data;
+    const obj = { ...(parsed as Record<string, unknown>) };
+    obj.projectId = null;
+    obj.mainThreadId = null;
+    delete obj.memoryTidyRoutineId;
+    return Buffer.from(JSON.stringify(obj, null, 2) + "\n", "utf8");
+  } catch {
+    return data;
+  }
+}
+
 export async function importProfileBackup({
   profileDir,
   raw,
+  resetT3Bindings = true,
 }: {
   profileDir: string;
   raw: Buffer;
+  resetT3Bindings?: boolean;
 }): Promise<{ ok: true; restored: string[] }> {
   let jsonBytes = raw;
   if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
@@ -225,9 +259,10 @@ export async function importProfileBackup({
   for (const { relPath, data } of validated) {
     const target = await assertNoSymlinkEscape(profileDir, relPath);
     await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    const bytes = resetT3Bindings && BOT_JSON_RE.test(relPath) ? sanitizeBotJson(data) : data;
     const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
     try {
-      await writeFile(temp, data, { flag: "wx", mode: 0o600 });
+      await writeFile(temp, bytes, { flag: "wx", mode: 0o600 });
       await rename(temp, target);
     } finally {
       await unlink(temp).catch(() => {});

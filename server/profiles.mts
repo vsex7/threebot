@@ -640,6 +640,7 @@ export async function addLocalProfile({
       profileDir: profileHome(home, id),
       port: t3Port,
       avoidPorts,
+      label: `Threebot ${id}`,
     });
     try {
       return await addProfile({

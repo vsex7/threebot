@@ -47,27 +47,51 @@ test("exportProfileBackup and importProfileBackup round-trip profile data and re
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const srcDir = path.join(root, "src");
-  await mkdir(path.join(srcDir, "bots", "alpha"), { recursive: true });
+  await mkdir(path.join(srcDir, "bots", "alpha", ".bot"), { recursive: true });
+  await mkdir(path.join(srcDir, "bots", ".botapp", "machines"), { recursive: true });
   await mkdir(path.join(srcDir, "t3-data"), { recursive: true });
   await writeFile(path.join(srcDir, "settings.json"), JSON.stringify({ userName: "Alice" }));
   await writeFile(path.join(srcDir, "bots", "alpha", "AGENTS.md"), "# Alpha Bot\n");
+  await writeFile(path.join(srcDir, "bots", "alpha", ".bot", "bot.json"), JSON.stringify({
+    name: "Alpha",
+    label: "Ops",
+    color: "blue",
+    pinned: true,
+    projectId: "old-proj-123",
+    mainThreadId: "old-thread-456",
+    memoryTidyRoutineId: "old-routine-789",
+  }));
+  await writeFile(path.join(srcDir, "bots", ".botapp", "session-secret"), "do-not-export-session-secret");
+  await writeFile(path.join(srcDir, "bots", ".botapp", "push.json"), "do-not-export-push");
+  await writeFile(path.join(srcDir, "bots", ".botapp", "access.json"), "do-not-export-access");
+  await writeFile(path.join(srcDir, "bots", ".botapp", "machines", "t3-mcp.json"), "do-not-export-t3-mcp");
+  await writeFile(path.join(srcDir, "bots", ".botapp", "threebot.db-wal"), "do-not-export-wal");
   await writeFile(path.join(srcDir, "vault.enc"), "encrypted-vault-bytes");
   await writeFile(path.join(srcDir, ".vault-key"), "secret-vault-key");
   await writeFile(path.join(srcDir, "t3-token"), "do-not-export-token");
   await writeFile(path.join(srcDir, "t3-data", "db.sqlite"), "do-not-export-t3-data");
 
-  // Default export omits vault, vault key, tokens, and t3-data.
+  // Default export omits vault, vault key, tokens, host secrets, WAL files, and t3-data.
   const basicGz = await exportProfileBackup({ profileDir: srcDir, profileId: "work", profileName: "Work" });
   const basicBundle = JSON.parse((await gunzipAsync(basicGz)).toString("utf8")) as ProfileBackupBundle;
-  assert.deepEqual(basicBundle.files.map((f) => f.path), ["bots/alpha/AGENTS.md", "settings.json"]);
+  assert.deepEqual(basicBundle.files.map((f) => f.path), ["bots/alpha/.bot/bot.json", "bots/alpha/AGENTS.md", "settings.json"]);
 
-  // Restore into a fresh directory.
+  // Restore into a fresh directory and verify T3 bindings in bot.json are stripped.
   const dstDir = path.join(root, "dst");
   const res = await importProfileBackup({ profileDir: dstDir, raw: basicGz });
   assert.equal(res.ok, true);
-  assert.deepEqual(res.restored, ["bots/alpha/AGENTS.md", "settings.json"]);
+  assert.deepEqual(res.restored, ["bots/alpha/.bot/bot.json", "bots/alpha/AGENTS.md", "settings.json"]);
   assert.equal(await readFile(path.join(dstDir, "settings.json"), "utf8"), JSON.stringify({ userName: "Alice" }));
   assert.equal(await readFile(path.join(dstDir, "bots", "alpha", "AGENTS.md"), "utf8"), "# Alpha Bot\n");
+  const restoredBot = JSON.parse(await readFile(path.join(dstDir, "bots", "alpha", ".bot", "bot.json"), "utf8"));
+  assert.deepEqual(restoredBot, {
+    name: "Alpha",
+    label: "Ops",
+    color: "blue",
+    pinned: true,
+    projectId: null,
+    mainThreadId: null,
+  });
 
   // With includeVault=true (without includeVaultKey), vault.enc is included but .vault-key is omitted.
   const vaultGz = await exportProfileBackup({ profileDir: srcDir, profileId: "work", includeVault: true });
@@ -88,7 +112,21 @@ test("importProfileBackup rejects path traversal, protected files, symlinks, and
   const dstDir = path.join(root, "dst");
   await mkdir(dstDir, { recursive: true });
 
-  for (const badPath of ["../escape.txt", "/etc/passwd", "a\\b.txt", "C:foo.txt", "bots/../secret", "t3-token", "profiles.json", "t3-data/x"]) {
+  for (const badPath of [
+    "../escape.txt",
+    "/etc/passwd",
+    "a\\b.txt",
+    "C:foo.txt",
+    "bots/../secret",
+    "t3-token",
+    "profiles.json",
+    "t3-data/x",
+    "bots/.botapp/session-secret",
+    "bots/.botapp/push.json",
+    "bots/.botapp/access.json",
+    "bots/.botapp/machines/t3-mcp.json",
+    "bots/.botapp/threebot.db-wal",
+  ]) {
     const raw = makeBundle([{ path: badPath, content: "bad" }]);
     await assert.rejects(importProfileBackup({ profileDir: dstDir, raw }));
     const gz = await gzipAsync(raw);

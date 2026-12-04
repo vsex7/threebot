@@ -423,17 +423,20 @@ import { existsSync, mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 const args = process.argv.slice(2);
 const flag = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
+if (args.includes("--data-dir") || args.includes("--url")) process.exit(2);
 if (args[0] === "serve") {
   const port = Number(flag("--port") || 4774);
-  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
-  mkdirSync(dataDir, { recursive: true });
+  const baseDir = flag("--base-dir");
+  if (!baseDir || !args.includes("--no-browser")) process.exit(2);
+  mkdirSync(baseDir, { recursive: true });
   const { startFakeT3 } = await import(${JSON.stringify(fixtureT3Path)});
-  const srv = await startFakeT3(dataDir, port, { environmentId: "managed-e2e-env", tokens: ["managed-e2e-token"] });
+  const srv = await startFakeT3(baseDir, port, { environmentId: "managed-e2e-env", tokens: ["managed-e2e-token"] });
   process.on("SIGTERM", () => srv.close().then(() => process.exit(0)));
   process.on("SIGINT", () => srv.close().then(() => process.exit(0)));
 } else if (args[0] === "auth" && args[1] === "session" && args[2] === "issue") {
-  const dataDir = flag("--data-dir") || process.env.T3_DATA_DIR;
-  if (!dataDir || !existsSync(dataDir)) process.exit(1);
+  const baseDir = flag("--base-dir");
+  const ttl = flag("--ttl");
+  if (!baseDir || !existsSync(baseDir) || !ttl || !args.includes("--token-only")) process.exit(1);
   console.log("managed-e2e-token");
 }
 `, "utf8");
