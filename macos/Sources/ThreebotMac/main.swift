@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import UserNotifications
 import WebKit
 
@@ -154,6 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var webView: WKWebView!
     private var profilesMenu: NSMenu!
     private var cachedProfiles: [ProfileEntry] = []
+    private var isProfilesMenuOpen = false
+    private var profilesFetchGeneration = 0
     private var profileWindows: [String: ProfileWindow] = [:]
     private var popupViews: [ObjectIdentifier: WKWebView] = [:]
     private var popupOpeners: [ObjectIdentifier: WKWebView] = [:]
@@ -357,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         profilesMenu = NSMenu(title: "Profiles")
         profilesMenu.delegate = self
-        populateProfilesMenu(with: nil)
+        populateProfilesMenu(with: cachedProfiles)
         let profilesItem = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
         profilesItem.submenu = profilesMenu
         menu.addItem(profilesItem)
@@ -395,10 +398,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc private func zoomOut() { let v = activeWebView(); v.pageZoom = max(0.5, v.pageZoom - 0.1) }
     @objc private func actualSize() { activeWebView().pageZoom = 1 }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    func menuWillOpen(_ menu: NSMenu) {
         if menu === profilesMenu {
-            Task { await fetchAndPopulateProfilesMenu() }
+            isProfilesMenuOpen = true
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === profilesMenu {
+            isProfilesMenuOpen = false
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === profilesMenu else { return }
+        populateProfilesMenu(with: cachedProfiles)
+        Task { await fetchAndPopulateProfilesMenu(updateMenu: false) }
     }
 
     @objc private func refreshProfilesFromMenu() {
@@ -411,24 +426,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         openProfileWindow(url: url, title: "Threebot — \(entry.name)", profileId: entry.id)
     }
 
-    private func fetchAndPopulateProfilesMenu() async {
+    private func matchingCookies(from cookies: [HTTPCookie], for url: URL) -> [HTTPCookie] {
+        let rawHost = unbracketed(url.host ?? "").lowercased()
+        guard !rawHost.isEmpty else { return [] }
+        let scheme = (url.scheme ?? "http").lowercased()
+        let path = url.path.isEmpty ? "/" : url.path
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let now = Date()
+
+        return cookies.filter { cookie in
+            if let expires = cookie.expiresDate, expires <= now {
+                return false
+            }
+            if cookie.isSecure && scheme != "https" {
+                return false
+            }
+            if let ports = cookie.portList, !ports.isEmpty, !ports.contains(NSNumber(value: port)) {
+                return false
+            }
+            let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+            if path != cookiePath {
+                let prefix = cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/"
+                if !path.hasPrefix(prefix) {
+                    return false
+                }
+            }
+            let domain = unbracketed(cookie.domain.lowercased())
+            if domain.hasPrefix(".") {
+                let suffix = String(domain.dropFirst())
+                return rawHost == suffix || rawHost.hasSuffix("." + suffix)
+            }
+            return rawHost == domain
+        }
+    }
+
+    private func fetchAndPopulateProfilesMenu(updateMenu: Bool = true) async {
+        profilesFetchGeneration += 1
+        let generation = profilesFetchGeneration
         let endpoint = gateway.appendingPathComponent("api/profiles")
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 3
+        request.httpShouldHandleCookies = false
+        if let store = webView?.configuration.websiteDataStore.httpCookieStore {
+            let cookies = matchingCookies(from: await store.allCookies(), for: endpoint)
+            if !cookies.isEmpty {
+                for (field, value) in HTTPCookie.requestHeaderFields(with: cookies) {
+                    request.setValue(value, forHTTPHeaderField: field)
+                }
+            }
+        }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            populateProfilesMenu(with: nil)
+              let http = response as? HTTPURLResponse else {
+            return
+        }
+        guard generation == profilesFetchGeneration else { return }
+        if http.statusCode == 401 {
+            cachedProfiles = []
+            if updateMenu && !isProfilesMenuOpen {
+                populateProfilesMenu(with: cachedProfiles)
+            }
+            return
+        }
+        guard (200...299).contains(http.statusCode) else {
             return
         }
         let directory = try? JSONDecoder().decode(ProfileDirectory?.self, from: data) ?? nil
         cachedProfiles = directory?.entries ?? []
-        populateProfilesMenu(with: directory)
+        if updateMenu && !isProfilesMenuOpen {
+            populateProfilesMenu(with: cachedProfiles)
+        }
     }
 
-    private func populateProfilesMenu(with directory: ProfileDirectory?) {
+    private func populateProfilesMenu(with entries: [ProfileEntry]) {
         guard profilesMenu != nil else { return }
         profilesMenu.removeAllItems()
-        let activeEntries = directory?.entries.filter { $0.archived != true } ?? []
+        let activeEntries = entries.filter { $0.archived != true }
         if activeEntries.isEmpty {
             let empty = profilesMenu.addItem(withTitle: "No profiles available", action: nil, keyEquivalent: "")
             empty.isEnabled = false
@@ -439,7 +511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 item.representedObject = entry
                 if let entryURL = URL(string: entry.url) {
                     let key = originKey(for: entryURL)
-                    let isOpen = isSameOrigin(entryURL, gateway) ? window.isVisible : (profileWindows[key] != nil)
+                    let isOpen = isSameOrigin(entryURL, gateway) ? (window?.isVisible ?? false) : (profileWindows[key] != nil)
                     if isOpen {
                         item.state = .on
                     }
@@ -685,6 +757,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
         if isAppWebView(view) { userNavigation = false }
+        if view === webView {
+            Task { await fetchAndPopulateProfilesMenu() }
+        }
     }
 
     func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {

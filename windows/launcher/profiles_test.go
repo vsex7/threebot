@@ -203,3 +203,19 @@ func TestFetchProfilesAndFormat(t *testing.T) {
 		t.Fatalf("unexpected empty message: %q", got)
 	}
 }
+
+func TestFetchProfilesUnauthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	dir, err := fetchProfiles(srv.URL, srv.Client())
+	if err == nil {
+		t.Fatalf("expected error on 401 Unauthorized, got dir=%+v", dir)
+	}
+	const want = "Threebot requires sign-in (local password enabled); open Threebot in the app to view profiles"
+	if err.Error() != want {
+		t.Fatalf("unexpected error: got %q, want %q", err.Error(), want)
+	}
+}

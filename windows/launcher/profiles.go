@@ -159,6 +159,9 @@ func fetchProfiles(gatewayBaseURL string, client *http.Client) (*ProfileDirector
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, errors.New("Threebot requires sign-in (local password enabled); open Threebot in the app to view profiles")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s returned status %d", endpoint, resp.StatusCode)
 	}

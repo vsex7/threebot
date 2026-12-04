@@ -723,6 +723,66 @@ test("ProfileManager Export backup link and Import backup file picker work", asy
   assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Imported backup for Work \(bots, settings\)/);
 });
 
+test("ProfileManager Edit profile submits new t3Token alongside style edits without changing t3Url and surfaces backup import errors", async () => {
+  let directoryState: ProfileDirectory = {
+    current: "personal",
+    entries: [
+      { id: "personal", name: "Personal", url: "http://127.0.0.1:3780" },
+      { id: "work", name: "Work", url: "http://work.threebot.localhost:3781", port: 3781, color: "blue", avatar: "work", t3Url: "http://127.0.0.1:4773" },
+    ],
+  };
+  handler = async (url, init) => {
+    if (url === "/api/profile-connections") return Response.json({ connections: {} });
+    if (url === "/api/profiles/work" && init.method === "PATCH") {
+      const patch = JSON.parse(String(init.body));
+      directoryState = {
+        ...directoryState,
+        entries: directoryState.entries.map((e) => e.id === "work" ? { ...e, name: patch.name, color: patch.color, avatar: patch.avatar } : e),
+      };
+      return Response.json(directoryState);
+    }
+    if (url === "/api/profiles/work/import" && init.method === "POST") {
+      return Response.json({ error: "Corrupt backup archive" }, { status: 400 });
+    }
+    throw new Error(`Unexpected ${url}`);
+  };
+
+  function Harness() {
+    const [pane, setPane] = useState("manage");
+    const [directory, setDirectory] = useState(directoryState);
+    return pane ? h(ProfileManager, { pane, setPane, directory, setDirectory, startup: false, setStartup: () => {} }) : null;
+  }
+  await render(h(Harness));
+
+  await click(document.querySelector('button[aria-label="Edit Work"]'));
+  await setInput(inputByLabel("Profile name"), "Work Reauthed");
+  await setInput(inputByLabel("New T3 Code access token (optional)"), "  tok-refreshed-42  ");
+  await click(findButton("Save"));
+
+  const patchCall = calls.find((c) => c.url === "/api/profiles/work" && c.method === "PATCH");
+  assert.deepEqual(patchCall?.body, {
+    name: "Work Reauthed",
+    color: "blue",
+    avatar: "work",
+    t3Token: "tok-refreshed-42",
+  });
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Manage profiles/);
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? "", /Work Reauthed/);
+
+  const workRow = [...document.querySelectorAll("li")].find((li) => li.textContent?.includes("Work Reauthed"));
+  await click(findButton("Import backup", workRow));
+  const fileInput = document.querySelector('input[type="file"][aria-label="Import backup file"]') as HTMLInputElement;
+  const badFile = new window.File(["not-json"], "bad.json", { type: "application/json" });
+  Object.defineProperty(fileInput, "files", { configurable: true, value: [badFile] });
+  await act(async () => {
+    fileInput.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await flush();
+
+  assert.equal(document.querySelector('[role="alert"]')?.textContent, "Corrupt backup archive");
+  assert.equal(document.querySelector('[role="status"]'), null);
+});
+
 test("RemoteAccessPane with localOnly and tailscaleAllowed shows Tailscale and hides Cloudflare", async () => {
   handler = async (url) => {
     if (url === "/api/access") {

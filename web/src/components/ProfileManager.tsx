@@ -182,7 +182,7 @@ export function ProfileManager({ pane, setPane, directory, setDirectory, startup
                       onClick={() => { importTargetRef.current = profile; importInputRef.current?.click(); }}><Upload size={13} /> Import backup</button>}
                     {pane === "manage" && <button type="button" className="rounded-lg p-2 hover:bg-hover" aria-label={`Edit ${profile.name}`} onClick={() => openPane({ edit: profile })}><Pencil size={14} /></button>}
                     {pane === "manage" && profile.id !== "personal" && <button type="button" className="rounded-lg p-2 hover:bg-hover" aria-label={`Archive ${profile.name}`} onClick={() => openPane({ archive: profile })}><Archive size={14} /></button>}
-                    {pane === "manage" && profile.id !== "personal" && connection?.status === "token-required" &&
+                    {pane === "manage" && profile.id !== "personal" && !profile.managedT3 && connection?.status === "token-required" &&
                       <Pill variant="soft" onClick={() => openPane({ token: profile })}>Renew token</Pill>}
                   </>}
               </div>
@@ -197,7 +197,7 @@ export function ProfileManager({ pane, setPane, directory, setDirectory, startup
         profile={pane === "add" ? undefined : pane.edit}
         managedT3Available={pane === "add" ? Boolean(directory.managedT3Available) : false}
         busy={busy} onCancel={manage}
-        onRenew={pane !== "add" && pane.edit.id !== "personal" ? () => openPane({ token: pane.edit }) : undefined}
+        onRenew={pane !== "add" && pane.edit.id !== "personal" && !pane.edit.managedT3 ? () => openPane({ token: pane.edit }) : undefined}
         onSave={form => void update(() => {
           if (pane === "add") {
             if (directory.managedT3Available && form.t3Mode === "managed") {
