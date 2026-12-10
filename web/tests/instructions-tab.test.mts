@@ -24,13 +24,15 @@ const bundle = await buildOnce({
       export { createElement, act } from "react";
       export { createRoot } from "react-dom/client";
       export { InstructionsTab } from ${JSON.stringify(`${src}components/Instructions.tsx`)};
-      export { useApp } from ${JSON.stringify(`${src}store.ts`)};` : undefined }],
+      export { useApp } from ${JSON.stringify(`${src}store.ts`)};
+      export { I18nProvider } from ${JSON.stringify(`${src}i18n/index.tsx`)};
+      export { default as zhCnCatalog } from ${JSON.stringify(fileURLToPath(new URL("../../shared/i18n/locales/zh-CN.mts", import.meta.url)))};` : undefined }],
   ssr: { noExternal: true }, build: { ssr: "virtual:instructions-tab-tests", write: false },
 });
 const testDir = await mkdtemp(join(tmpdir(), "bot-instructions-tab-"));
 const testEntry = join(testDir, "components.mjs");
 await writeFile(testEntry, entryChunk(bundle).code);
-const { createElement: h, act, createRoot, InstructionsTab, useApp } = await import(pathToFileURL(testEntry).href);
+const { createElement: h, act, createRoot, InstructionsTab, useApp, I18nProvider, zhCnCatalog } = await import(pathToFileURL(testEntry).href);
 after(async () => { for (const channel of channels) { channel.port1.close(); channel.port2.close(); } await window.happyDOM.close(); await rm(testDir, { recursive: true }); });
 
 const bot = { slug: "alpha", name: "Alpha", label: "Code reviewer" } as any;
@@ -178,4 +180,22 @@ test("a failed load is an error state with a retry, not a crashed tab", async ()
   assert.match(host.textContent ?? "", /Couldn't load instructions/u);
   assert.match(host.textContent ?? "", /Bot not found/u);
   assert.ok(button("Retry"));
+});
+
+test("renders InstructionsTab and InstructionsEditor in zh-CN when locale is zh-CN", async () => {
+  const loaders = { "zh-CN": async () => zhCnCatalog };
+  await act(async () => root.render(h(I18nProvider, { initialLocale: "zh-CN", loaders, persist: false, syncDocument: false },
+    h(InstructionsTab, { bot }))));
+  await settle();
+  await settle();
+  assert.match(host.textContent ?? "", /指令/u);
+  assert.ok(button("编辑"));
+  assert.match(host.textContent ?? "", /设置 › 权限/u);
+  await click(button("编辑"));
+  const modal = dialog();
+  assert.ok(modal);
+  assert.match(modal.textContent ?? "", /编辑指令/u);
+  assert.ok(button("预览", modal));
+  assert.ok(button("保存", modal));
+  await click(button("取消", modal));
 });
