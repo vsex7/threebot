@@ -52,6 +52,8 @@ const bundle = await buildOnce({
           ? `
             export { createElement, act } from "react";
             export { createRoot } from "react-dom/client";
+            export { I18nProvider } from ${JSON.stringify(`${src}i18n/index.tsx`)};
+            export { catalog as zhCnCatalog } from ${JSON.stringify(fileURLToPath(new URL("../../shared/i18n/locales/zh-CN.mts", import.meta.url)))};
             export {
               UsageDashboardCard,
               computeNiceAxis,
@@ -77,6 +79,8 @@ const {
   createElement: h,
   act,
   createRoot,
+  I18nProvider,
+  zhCnCatalog,
   UsageDashboardCard,
   computeNiceAxis,
   buildStackedAreaPaths,
@@ -378,5 +382,36 @@ test("autonomous fetchDashboard recovers cleanly on Retry without re-fetching wh
   await click(host.querySelector('[data-lab-tab="anthropic"]'));
   assert.equal(calls, 2);
   assert.equal(host.querySelector('[data-usage-hero="true"]')?.textContent?.trim(), "36%");
+});
+
+test("UsageDashboardCard renders localized zh-CN labels, grouping pills, legend, and reset pill", async () => {
+  await act(async () => {
+    root.render(
+      h(
+        I18nProvider,
+        {
+          initialLocale: "zh-CN",
+          persist: false,
+          syncDocument: false,
+          loaders: { "zh-CN": async () => zhCnCatalog },
+        },
+        h(UsageDashboardCard, { data: multiLabDashboard, defaultLab: "anthropic" }),
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  const card = host.querySelector<HTMLElement>('[data-usage-dashboard="ready"]');
+  assert.ok(card);
+  assert.equal(card.getAttribute("aria-label"), "用量仪表板");
+  assert.match(host.querySelector('[data-usage-subtitle="true"]')?.textContent ?? "", /每周限额已用/);
+  assert.match(host.querySelector('[data-usage-reset-pill="true"]')?.textContent ?? "", /重置/);
+  assert.equal(host.querySelector('[data-lab-tab="all"]')?.textContent?.trim(), "全部");
+  assert.equal(host.querySelector('[data-group-mode="source"]')?.textContent?.trim(), "按来源");
+  assert.equal(host.querySelector('[data-group-mode="bot"]')?.textContent?.trim(), "按 Bot");
+  assert.equal(host.querySelector('[data-group-mode="lab"]')?.textContent?.trim(), "按实验室");
+  const legendText = host.querySelector('[data-usage-legend="true"]')?.textContent ?? "";
+  assert.match(legendText, /你/);
+  assert.match(legendText, /例程/);
 });
 

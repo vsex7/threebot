@@ -49,6 +49,8 @@ const bundle = await buildOnce({
     load: (id) => id === "\0stats-reminder" ? `
       export { createElement, act } from "react";
       export { createRoot } from "react-dom/client";
+      export { I18nProvider } from ${JSON.stringify(join(src, "i18n/index.tsx"))};
+      export { catalog as zhCnCatalog } from ${JSON.stringify(fileURLToPath(new URL("../../shared/i18n/locales/zh-CN.mts", import.meta.url)))};
       export { SidebarReminders } from ${JSON.stringify(join(src, "components/SidebarReminders.tsx"))};
       export { STATS_ASKED_KEY } from ${JSON.stringify(join(src, "lib/statsReminder.ts"))};
       export { useApp } from ${JSON.stringify(join(src, "store.ts"))};` : undefined,
@@ -58,7 +60,7 @@ const bundle = await buildOnce({
 const directory = await mkdtemp(join(tmpdir(), "stats-reminder-test-"));
 const file = join(directory, "stats-reminder.mjs");
 await writeFile(file, entryChunk(bundle).code);
-const { createElement: h, act, createRoot, SidebarReminders, STATS_ASKED_KEY, useApp } = await import(pathToFileURL(file).href);
+const { createElement: h, act, createRoot, I18nProvider, zhCnCatalog, SidebarReminders, STATS_ASKED_KEY, useApp } = await import(pathToFileURL(file).href);
 after(async () => {
   for (const channel of channels) { channel.port1.close(); channel.port2.close(); }
   await window.happyDOM.close();
@@ -210,4 +212,39 @@ test("Details opens the privacy summary with Share and No thanks", async () => {
     assert.equal(document.querySelector('[role="dialog"]'), null);
     assert.equal(view.stats(), null);
   } finally { await view.unmount(); }
+});
+
+test("StatsReminder renders localized zh-CN copy and modal summary", async () => {
+  localStorage.setItem("bot.valueSignals", VALUED);
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  try {
+    await act(async () => {
+      useApp.setState({ settings: { sections: [], beta: { projects: false } }, bots: { alpha: bot }, ...answered });
+      root.render(
+        h(
+          I18nProvider,
+          {
+            initialLocale: "zh-CN",
+            persist: false,
+            syncDocument: false,
+            loaders: { "zh-CN": async () => zhCnCatalog },
+          },
+          h(SidebarReminders),
+        ),
+      );
+      await flush();
+    });
+    const card = document.querySelector(".stats-reminder");
+    assert.ok(card);
+    assert.match(card.textContent ?? "", /分享使用统计？/);
+    assert.match(card.textContent ?? "", /仅包含 Threebot 版本、操作系统及各模型的 token 计数/);
+    const details = [...card.querySelectorAll("button")].find((b) => b.textContent === "详情")!;
+    assert.ok(details);
+    await act(async () => { details.click(); await flush(); });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    assert.match(dialog.textContent ?? "", /愿意分享匿名使用统计吗？/);
+    assert.match(dialog.textContent ?? "", /设置 → 通用 → 隐私/);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });

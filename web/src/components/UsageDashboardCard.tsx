@@ -2,6 +2,7 @@ import clsx from "clsx";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../lib/api";
 import { formatTokens, resetsIn } from "../lib/usageApi";
+import { LOCALE_META, useLocale, useT, type LocaleCode, type MessageKey } from "../i18n";
 
 export type UsageLabId = "anthropic" | "google" | "openai" | "xai" | "other";
 export type UsageLabFilter = "all" | UsageLabId;
@@ -111,38 +112,53 @@ export type UsageDashboardCardProps = {
   className?: string;
 };
 
-const GROUP_OPTIONS: readonly { id: UsageGroupBy; label: string }[] = [
-  { id: "source", label: "By source" },
-  { id: "bot", label: "By Bot" },
-  { id: "lab", label: "By lab" },
+const GROUP_OPTIONS: readonly { id: UsageGroupBy; labelKey: MessageKey }[] = [
+  { id: "source", labelKey: "usage.groupBySource" },
+  { id: "bot", labelKey: "usage.groupByBot" },
+  { id: "lab", labelKey: "usage.groupByLab" },
 ];
 
-const shortDayFormatter = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  timeZone: "UTC",
-});
-
-/** Format `YYYY-MM-DD` as `Dec 8`. */
-export function formatShortDay(ymd: string): string {
-  const parsed = Date.parse(`${ymd}T00:00:00Z`);
-  if (!Number.isFinite(parsed)) return ymd;
-  return shortDayFormatter.format(parsed);
+function bcp47Tag(locale: LocaleCode | string): string {
+  if (locale === "en") return "en-US";
+  return locale in LOCALE_META ? LOCALE_META[locale as LocaleCode].bcp47 : locale;
 }
 
-/** Format an ISO reset timestamp as `Resets Dec 15` in the dashboard's time zone. */
-export function formatResetDate(iso: string, timeZone?: string): string {
+const shortDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
+function getShortDayFormatter(locale: LocaleCode | string): Intl.DateTimeFormat {
+  const tag = bcp47Tag(locale);
+  let fmt = shortDayFormatterCache.get(tag);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(tag, { month: "short", day: "numeric", timeZone: "UTC" });
+    shortDayFormatterCache.set(tag, fmt);
+  }
+  return fmt;
+}
+
+/** Format `YYYY-MM-DD` as `Dec 8` (or locale equivalent). */
+export function formatShortDay(ymd: string, locale: LocaleCode | string = "en"): string {
+  const parsed = Date.parse(`${ymd}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return ymd;
+  return getShortDayFormatter(locale).format(parsed);
+}
+
+/** Format an ISO reset timestamp as `Resets Dec 15` (or localized) in the dashboard's time zone. */
+export function formatResetDate(
+  iso: string,
+  timeZone?: string,
+  locale: LocaleCode | string = "en",
+  formatLabel: (date: string) => string = (date) => `Resets ${date}`,
+): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   try {
-    const label = new Intl.DateTimeFormat("en-US", {
+    const label = new Intl.DateTimeFormat(bcp47Tag(locale), {
       month: "short",
       day: "numeric",
       timeZone: timeZone || undefined,
     }).format(ms);
-    return `Resets ${label}`;
+    return formatLabel(label);
   } catch {
-    return `Resets ${shortDayFormatter.format(ms)}`;
+    return formatLabel(getShortDayFormatter(locale).format(ms));
   }
 }
 
@@ -370,16 +386,20 @@ export function buildStackedAreaPaths({
 function StackedAreaChart({
   days,
   group,
+  groupBy,
   mode,
   hoveredSliceId,
   onSelectSlice,
 }: {
   days: readonly string[];
   group: UsageGroupView;
+  groupBy: UsageGroupBy;
   mode: "percent" | "tokens";
   hoveredSliceId: string | null;
   onSelectSlice: (sliceId: string | null) => void;
 }) {
+  const t = useT();
+  const { locale } = useLocale();
   const chartUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(640);
@@ -478,7 +498,7 @@ function StackedAreaChart({
     >
       <svg
         role="img"
-        aria-label={mode === "percent" ? "Daily usage percentage stacked area chart" : "Daily token usage stacked area chart"}
+        aria-label={mode === "percent" ? t("usage.chartAriaPercent") : t("usage.chartAriaTokens")}
         viewBox={`0 0 ${W} ${H}`}
         className="block h-[204px] w-full overflow-visible"
       >
@@ -601,7 +621,7 @@ function StackedAreaChart({
               fontSize={11.5}
               fontWeight={activeDayIndex === index ? 600 : 400}
             >
-              {formatShortDay(day)}
+              {formatShortDay(day, locale)}
             </text>
           );
         })}
@@ -622,7 +642,7 @@ function StackedAreaChart({
               fill="transparent"
               tabIndex={0}
               role="button"
-              aria-label={`Usage on ${formatShortDay(day)}`}
+              aria-label={t("usage.dayAria", { day: formatShortDay(day, locale) })}
               className="cursor-pointer outline-none"
               onMouseEnter={() => setHoverDay(index)}
               onClick={() => setHoverDay((prev) => (prev === index ? null : index))}
@@ -642,15 +662,15 @@ function StackedAreaChart({
           className="pointer-events-none absolute z-10 min-w-[168px] rounded-xl border border-line-strong bg-elevated px-3 py-2 text-xs text-fg shadow-lg"
         >
           <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-line pb-1 font-medium">
-            <span>{formatShortDay(activeDayYmd)}</span>
+            <span>{formatShortDay(activeDayYmd, locale)}</span>
             <span className="tabular-nums text-muted">
               {mode === "percent"
                 ? `${formatDetailedPercent(activeDayTotal)}`
-                : `${formatTokens(activeDayTokens)} tokens`}
+                : t("usage.tokensCount", { tokens: formatTokens(activeDayTokens) })}
             </span>
           </div>
           {group.slices.length === 0 ? (
-            <div className="text-muted">No recorded usage</div>
+            <div className="text-muted">{t("usage.noRecordedUsage")}</div>
           ) : (
             <div className="flex flex-col gap-1">
               {group.slices.map((slice) => {
@@ -658,6 +678,11 @@ function StackedAreaChart({
                 const dayPct = mode === "percent"
                   ? (slice.dailyLimitPercent?.[activeDayIndex] ?? 0)
                   : (slice.dailySharePercent[activeDayIndex] ?? 0);
+                const label = groupBy === "source"
+                  ? (slice.id === "you" ? t("common.you") : slice.id === "routine" ? t("nav.routines") : slice.id === "bot" ? t("usage.otherBots") : slice.label)
+                  : groupBy === "lab" && slice.id === "other"
+                    ? t("usage.otherLab")
+                    : slice.label;
                 return (
                   <div key={slice.id} className="flex items-center justify-between gap-3">
                     <span className="flex min-w-0 items-center gap-1.5 text-muted">
@@ -665,7 +690,7 @@ function StackedAreaChart({
                         className="inline-block size-2 shrink-0 rounded-[2px]"
                         style={{ backgroundColor: slice.color }}
                       />
-                      <span className="truncate">{slice.label}</span>
+                      <span className="truncate">{label}</span>
                     </span>
                     <span className="shrink-0 font-medium tabular-nums text-fg">
                       {mode === "percent"
@@ -698,6 +723,8 @@ export function UsageDashboardCard({
   onGroupByChange,
   className,
 }: UsageDashboardCardProps) {
+  const t = useT();
+  const { locale } = useLocale();
   const [fetchedState, setFetchedState] = useState<{
     data: UsageDashboardResponse;
     days: number;
@@ -752,7 +779,7 @@ export function UsageDashboardCard({
       })
       .catch(() => {
         if (!live) return;
-        setError("Couldn't load usage dashboard.");
+        setError(t("usage.loadError"));
         setLoading(false);
       });
     return () => {
@@ -788,7 +815,7 @@ export function UsageDashboardCard({
   if (!data && loading) {
     return (
       <section
-        aria-label="Usage dashboard"
+        aria-label={t("usage.dashboardAria")}
         data-usage-dashboard="loading"
         className={clsx("w-full rounded-[20px] border border-line bg-card p-5 text-fg sm:p-6", className)}
       >
@@ -807,19 +834,19 @@ export function UsageDashboardCard({
   if (!data || !activeView) {
     return (
       <section
-        aria-label="Usage dashboard"
+        aria-label={t("usage.dashboardAria")}
         data-usage-dashboard="error"
         className={clsx("w-full rounded-[20px] border border-line bg-card p-5 text-fg sm:p-6", className)}
       >
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted" role="alert">
-          <span>{error || "Usage data is currently unavailable."}</span>
+          <span>{error || t("usage.unavailable")}</span>
           {suppliedData === undefined && (
             <button
               type="button"
               onClick={() => setReloadTick((n) => n + 1)}
               className="rounded-full border border-line bg-pill-soft px-3 py-1 text-xs font-medium text-fg hover:bg-hover"
             >
-              Retry
+              {t("common.retry")}
             </button>
           )}
         </div>
@@ -829,21 +856,35 @@ export function UsageDashboardCard({
 
   const groupView = activeView.groups[groupBy] ?? activeView.groups.source;
   const chartMode: "percent" | "tokens" = activeView.hasLimit ? "percent" : "tokens";
-  const dateRangeLabel = `${formatShortDay(activeView.since)} – ${formatShortDay(activeView.until)}`;
-  const resetPillLabel = activeView.resetsAt ? formatResetDate(activeView.resetsAt, data.timeZone) : "";
+  const dateRangeLabel = `${formatShortDay(activeView.since, locale)} – ${formatShortDay(activeView.until, locale)}`;
+  const resetPillLabel = activeView.resetsAt
+    ? formatResetDate(activeView.resetsAt, data.timeZone, locale, (date) => t("usage.resetsDate", { date }))
+    : "";
   const resetTitle = activeView.resetsAt ? resetsIn(activeView.resetsAt) : undefined;
+  const resolveSliceLabel = (slice: UsageSlice) => {
+    if (groupBy === "source") {
+      if (slice.id === "you") return t("common.you");
+      if (slice.id === "routine") return t("nav.routines");
+      if (slice.id === "bot") return t("usage.otherBots");
+    }
+    if (groupBy === "lab" && slice.id === "other") return t("usage.otherLab");
+    return slice.label;
+  };
+  const limitDescription = activeView.limitLabel && activeView.limitLabel !== "of your weekly limit"
+    ? activeView.limitLabel
+    : t("usage.ofWeeklyLimit");
 
   // Build hero figure & subtitle cleanly for both limit-backed and fallback token/USD modes.
   const heroFigure = activeView.hasLimit && activeView.limitPercent !== null
     ? formatPercent(activeView.limitPercent)
-    : `${formatTokens(activeView.totalTokens)} tokens`;
+    : t("usage.tokensCount", { tokens: formatTokens(activeView.totalTokens) });
 
   const heroSubtitle = activeView.hasLimit
-    ? `${activeView.limitLabel ?? "of your weekly limit"} · ${dateRangeLabel}`
+    ? `${limitDescription} · ${dateRangeLabel}`
     : [
         activeView.costUsd !== null ? `≈ ${formatCurrency(activeView.costUsd)}` : null,
         dateRangeLabel,
-        activeView.turns > 0 ? `${activeView.turns} turn${activeView.turns === 1 ? "" : "s"}` : null,
+        activeView.turns > 0 ? t("usage.turnsCount", { count: activeView.turns }) : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -852,7 +893,7 @@ export function UsageDashboardCard({
   const barSegments = groupView.slices
     .map((slice) => {
       const pct = activeView.hasLimit ? (slice.limitPercent ?? 0) : slice.sharePercent;
-      return { id: slice.id, label: slice.label, color: slice.color, widthPct: Math.max(0, Math.min(100, pct)) };
+      return { id: slice.id, label: resolveSliceLabel(slice), color: slice.color, widthPct: Math.max(0, Math.min(100, pct)) };
     })
     .filter((seg) => seg.widthPct > 0);
 
@@ -870,7 +911,7 @@ export function UsageDashboardCard({
 
   return (
     <section
-      aria-label="Usage dashboard"
+      aria-label={t("usage.dashboardAria")}
       data-usage-dashboard="ready"
       data-usage-mode={chartMode}
       data-active-lab={activeLab}
@@ -886,11 +927,12 @@ export function UsageDashboardCard({
           {showLabTabs ? (
             <div
               role="tablist"
-              aria-label="Filter by provider lab"
+              aria-label={t("usage.filterByLabAria")}
               className="flex flex-wrap items-center gap-1.5"
             >
               {data.labs.map((tab) => {
                 const selected = tab.id === activeLab;
+                const tabLabel = tab.id === "all" ? t("common.all") : tab.id === "other" ? t("usage.otherLab") : tab.shortLabel;
                 return (
                   <button
                     key={tab.id}
@@ -913,7 +955,7 @@ export function UsageDashboardCard({
                         style={{ backgroundColor: selected ? "currentColor" : tab.color }}
                       />
                     )}
-                    <span>{tab.shortLabel}</span>
+                    <span>{tabLabel}</span>
                     {tab.id !== "all" && tab.limitPercent !== null && (
                       <span className={clsx("tabular-nums", selected ? "opacity-80" : "text-faint")}>
                         {formatPercent(tab.limitPercent)}
@@ -924,7 +966,9 @@ export function UsageDashboardCard({
               })}
             </div>
           ) : (
-            <div className="text-xs font-medium text-muted">{activeView.labLabel}</div>
+            <div className="text-xs font-medium text-muted">
+              {activeView.lab === "all" ? t("usage.allLabs") : activeView.lab === "other" ? t("usage.otherLab") : activeView.labLabel}
+            </div>
           )}
 
           {resetPillLabel && (
@@ -955,7 +999,7 @@ export function UsageDashboardCard({
 
         <div
           role="group"
-          aria-label="Group usage by"
+          aria-label={t("usage.groupByAria")}
           className="inline-flex shrink-0 items-center rounded-full border border-line bg-pill-soft p-1"
         >
           {GROUP_OPTIONS.map((opt) => {
@@ -974,7 +1018,7 @@ export function UsageDashboardCard({
                     : "text-muted hover:text-fg",
                 )}
               >
-                {opt.label}
+                {t(opt.labelKey)}
               </button>
             );
           })}
@@ -987,8 +1031,8 @@ export function UsageDashboardCard({
         role="img"
         aria-label={
           activeView.hasLimit && activeView.limitPercent !== null
-            ? `${formatPercent(activeView.limitPercent)} of weekly limit used`
-            : `${formatTokens(activeView.totalTokens)} tokens used`
+            ? t("usage.weeklyLimitUsedAria", { percent: formatPercent(activeView.limitPercent) })
+            : t("usage.tokensUsedAria", { tokens: formatTokens(activeView.totalTokens) })
         }
         className="mt-5 flex h-2.5 w-full items-center gap-[2px] overflow-hidden rounded-full bg-active"
       >
@@ -1064,7 +1108,7 @@ export function UsageDashboardCard({
                     className="inline-block size-2.5 shrink-0 rounded-[3px]"
                     style={{ backgroundColor: slice.color }}
                   />
-                  <span className="truncate text-[13.5px] text-muted">{slice.label}</span>
+                  <span className="truncate text-[13.5px] text-muted">{resolveSliceLabel(slice)}</span>
                 </span>
                 <span className="flex shrink-0 items-baseline gap-1.5 tabular-nums">
                   <span className="text-[13.5px] font-medium text-fg">{primaryMetric}</span>
@@ -1077,8 +1121,8 @@ export function UsageDashboardCard({
       ) : (
         <p data-usage-empty="true" className="mt-4 text-[13.5px] text-muted">
           {activeView.hasLimit && activeView.limitPercent !== null && activeView.limitPercent > 0
-            ? "Provider limit usage recorded outside Bot turns in this window."
-            : "No Bot usage recorded in this window yet."}
+            ? t("usage.emptyOutsideTurns")
+            : t("usage.emptyNoUsage")}
         </p>
       )}
 
@@ -1087,6 +1131,7 @@ export function UsageDashboardCard({
         <StackedAreaChart
           days={activeView.days}
           group={groupView}
+          groupBy={groupBy}
           mode={chartMode}
           hoveredSliceId={hoveredSliceId}
           onSelectSlice={setHoveredSliceId}

@@ -19,6 +19,7 @@ import { refreshProviders, useApp } from "../store";
 import { AddProviderButton } from "./AddProviderButton";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { Modal, Pill, Switch } from "./ui";
+import { useT } from "../i18n";
 
 const FAVORITES_KEY = "threebot:favorite-models";
 
@@ -46,14 +47,15 @@ export function modelDisplayName(value: ModelSelection | null | undefined, provi
   return model ? getTriggerDisplayModelName(model, provider?.driver) : value?.model ?? "";
 }
 
-export function ModelLabel({ value, fallback = "Choose a model", wrap = false }: { value: ModelSelection | null; fallback?: string; wrap?: boolean }) {
+export function ModelLabel({ value, fallback, wrap = false }: { value: ModelSelection | null; fallback?: string; wrap?: boolean }) {
+  const t = useT();
   const providers = useApp((s) => s.providers);
   const provider = providers.find((p) => p.instanceId === value?.instanceId);
   const model = provider?.models.find((m) => m.slug === value?.model);
   const traits = provider && model ? buildTraitsTriggerDisplay({ driver: provider.driver, descriptors: getSelectedTraits(model, value?.options).descriptors }).label : "";
   return <>
     {provider && <ProviderInstanceIcon driver={provider.driver} displayName={provider.displayName} className="size-4 shrink-0 text-muted" iconClassName="size-4" />}
-    <span className={wrap ? "min-w-0 break-words" : "name"}>{model ? getTriggerDisplayModelName(model, provider?.driver) : value?.model || fallback}</span>
+    <span className={wrap ? "min-w-0 break-words" : "name"}>{model ? getTriggerDisplayModelName(model, provider?.driver) : value?.model || (fallback ?? t("settings.models.chooseModel"))}</span>
     {traits && <span className={wrap ? "shrink-0 text-muted" : "traits"}>{traits}</span>}
   </>;
 }
@@ -72,7 +74,7 @@ export type ModelConfirmStep = {
   onConfirm: (selection: ModelSelection) => Promise<void>;
 };
 
-export function ModelPicker({ value, onChange, trigger, triggerRef, triggerClassName, describedBy, title = "Model", note, confirmStep }: {
+export function ModelPicker({ value, onChange, trigger, triggerRef, triggerClassName, describedBy, title, note, confirmStep }: {
   value: ModelSelection | null;
   onChange: (selection: ModelSelection) => void;
   /** Replaces the default trigger. Call `open` to show the sheet. */
@@ -85,6 +87,7 @@ export function ModelPicker({ value, onChange, trigger, triggerRef, triggerClass
   /** Replaces the list with a confirmation step after a pick; `onChange` is not called. */
   confirmStep?: ModelConfirmStep;
 }) {
+  const t = useT();
   const providers = useApp((s) => s.providers);
   const [open, setOpen] = useState(false);
   const openSheet = () => setOpen(true);
@@ -95,7 +98,7 @@ export function ModelPicker({ value, onChange, trigger, triggerRef, triggerClass
         <ChevronRight size={15} className="go" />
       </button>
     )}
-    {open && <ModelSheet providers={providers} value={value} onChange={onChange} onClose={() => setOpen(false)} title={title} note={note} confirmStep={confirmStep} />}
+    {open && <ModelSheet providers={providers} value={value} onChange={onChange} onClose={() => setOpen(false)} title={title ?? t("bots.details.modelTitle")} note={note} confirmStep={confirmStep} />}
   </>;
 }
 
@@ -107,6 +110,7 @@ type ListedItem = {
 };
 
 function ModelSheet({ providers, value, onChange, onClose, title, note, confirmStep }: { providers: Provider[]; value: ModelSelection | null; onChange: (selection: ModelSelection) => void; onClose: () => void; title: string; note?: string; confirmStep?: ModelConfirmStep }) {
+  const t = useT();
   const preferences = useApp((s) => s.providerModelPreferences);
   const [activeTab, setActiveTab] = useState<string>(value?.instanceId ?? providers[0]?.instanceId ?? "favorites");
   const [query, setQuery] = useState("");
@@ -198,7 +202,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
     if (!stepSelection || !confirmStep || stepBusy || confirmStep.unavailable) return;
     setStepBusy(true); setStepError("");
     try { await confirmStep.onConfirm(stepSelection); onClose(); }
-    catch (cause) { setStepError(cause instanceof Error ? cause.message : "Couldn’t apply this change"); }
+    catch (cause) { setStepError(cause instanceof Error ? cause.message : t("settings.models.applyError")); }
     finally { setStepBusy(false); }
   };
 
@@ -219,7 +223,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
       <div className={clsx("dialog-body flex flex-col sm:flex-row p-0 overflow-hidden", stepSelection ? "h-auto" : "h-[480px] max-h-[75vh]")}>
         {/* Left vertical sidebar (desktop) */}
         {providers.length > 0 && !stepSelection && (
-          <div className="hidden sm:flex flex-col w-12 shrink-0 border-r border-line bg-[var(--bg-card)]/40 p-1.5 gap-1.5 items-center" role="tablist" aria-label="Providers">
+          <div className="hidden sm:flex flex-col w-12 shrink-0 border-r border-line bg-[var(--bg-card)]/40 p-1.5 gap-1.5 items-center" role="tablist" aria-label={t("settings.models.providersAria")}>
             <button
               type="button"
               role="tab"
@@ -229,11 +233,11 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
                 activeTab === "favorites" ? "bg-[var(--pill)] text-[var(--pill-fg)] shadow-xs" : "text-muted hover:bg-[var(--bg-hover)] hover:text-foreground"
               )}
               onClick={() => { setActiveTab("favorites"); setQuery(""); }}
-              title="Favorites"
-              aria-label="Favorites"
+              title={t("settings.models.favorites")}
+              aria-label={t("settings.models.favorites")}
             >
               <Star size={17} className={activeTab === "favorites" ? "fill-current" : ""} />
-              <span className="sr-only">Favorites</span>
+              <span className="sr-only">{t("settings.models.favorites")}</span>
             </button>
             <div className="w-5 h-px bg-line my-0.5" />
             {providers.map((p) => {
@@ -262,7 +266,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
 
         {/* Mobile top tabs */}
         {providers.length > 0 && !stepSelection && (
-          <div className="flex sm:hidden overflow-x-auto p-2 border-b border-line gap-1.5 shrink-0" role="tablist" aria-label="Providers">
+          <div className="flex sm:hidden overflow-x-auto p-2 border-b border-line gap-1.5 shrink-0" role="tablist" aria-label={t("settings.models.providersAria")}>
             <button
               type="button"
               role="tab"
@@ -274,7 +278,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
               onClick={() => { setActiveTab("favorites"); setQuery(""); }}
             >
               <Star size={13} className={activeTab === "favorites" ? "fill-current" : ""} />
-              <span>Favorites</span>
+              <span>{t("settings.models.favorites")}</span>
             </button>
             {providers.map((p) => {
               const isSelected = activeTab === p.instanceId;
@@ -307,8 +311,8 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
             {confirmStep.unavailable && <p className="shrink-0 text-[13px] text-muted">{confirmStep.unavailable}</p>}
             {stepError && <p role="alert" className="shrink-0 break-words rounded-xl bg-card px-2.5 py-2 text-[13px] text-danger">{stepError}</p>}
             <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Pill disabled={stepBusy || !!confirmStep.unavailable} onClick={() => void runStep()}>{stepBusy ? (confirmStep.busyLabel ?? "Saving…") : confirmStep.actionLabel}</Pill>
-              <Pill variant="soft" disabled={stepBusy} onClick={backToModels}>Back</Pill>
+              <Pill disabled={stepBusy || !!confirmStep.unavailable} onClick={() => void runStep()}>{stepBusy ? (confirmStep.busyLabel ?? t("common.saving")) : confirmStep.actionLabel}</Pill>
+              <Pill variant="soft" disabled={stepBusy} onClick={backToModels}>{t("common.back")}</Pill>
             </div>
           </> : <>
           <input
@@ -316,10 +320,10 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
             className="model-search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search models"
-            aria-label="Search models"
+            placeholder={t("nav.commandPalette.modelsAria")}
+            aria-label={t("nav.commandPalette.modelsAria")}
           />
-          <div className="model-list flex-1 overflow-y-auto" role="radiogroup" aria-label="Models">
+          <div className="model-list flex-1 overflow-y-auto" role="radiogroup" aria-label={t("settings.pane.models")}>
             {items.map(({ model, instanceId: itemInstId, driver: itemDriver, displayName: itemDisplayName }) => {
               const selected = itemInstId === value?.instanceId && model.slug === value?.model;
               const fav = isFavorite(itemInstId, model.slug);
@@ -355,8 +359,8 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
                       e.stopPropagation();
                       toggleFavorite(itemInstId, model.slug);
                     }}
-                    aria-label={fav ? "Remove from favorites" : "Add to favorites"}
-                    title={fav ? "Remove from favorites" : "Add to favorites"}
+                    aria-label={fav ? t("settings.models.removeFavorite") : t("settings.models.addFavorite")}
+                    title={fav ? t("settings.models.removeFavorite") : t("settings.models.addFavorite")}
                   >
                     <Star size={14} className={fav ? "fill-amber-400" : ""} />
                   </button>
@@ -366,13 +370,13 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
             {activeTab === "favorites" && items.length === 0 && (
               <div className="flex flex-col items-center justify-center p-8 text-center text-muted gap-2">
                 <Star size={24} className="opacity-40" />
-                <span className="text-sm font-medium">No favorite models yet</span>
-                <span className="text-xs max-w-[240px]">Star any model in a provider's list to quickly find it here.</span>
+                <span className="text-sm font-medium">{t("settings.models.noFavoritesTitle")}</span>
+                <span className="text-xs max-w-[240px]">{t("settings.models.noFavoritesDesc")}</span>
               </div>
             )}
             {query.trim() && items.length === 0 && activeTab !== "favorites" && (
               <div className="flex flex-col items-center justify-center p-8 text-center text-muted gap-2">
-                <span className="text-sm">No models found for "{query}"</span>
+                <span className="text-sm">{t("settings.models.noModelsFound", { query })}</span>
               </div>
             )}
           </div>
@@ -384,7 +388,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
           {hasTraits && (
             <div className="sm:hidden border-t border-line pt-2.5 mt-1 flex flex-col gap-2 shrink-0">
               <div className="text-xs font-medium text-muted">
-                {currentModel ? getDisplayModelName(currentModel) : "Options"}
+                {currentModel ? getDisplayModelName(currentModel) : t("settings.models.options")}
               </div>
               {selectDescriptors.map((descriptor) => (
                 <div key={descriptor.id} className="flex flex-col gap-1">
@@ -422,7 +426,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
         {hasTraits && !stepSelection && (
           <div className="model-traits-col hidden sm:flex flex-col w-52 shrink-0 border-l border-line p-3 gap-3 overflow-y-auto bg-[var(--bg-card)]/20">
             <div className="text-xs font-semibold text-muted tracking-wide uppercase px-1">
-              {currentModel ? getDisplayModelName(currentModel) : "Options"}
+              {currentModel ? getDisplayModelName(currentModel) : t("settings.models.options")}
             </div>
             {selectDescriptors.map((descriptor) => (
               <div key={descriptor.id} className="flex flex-col gap-1.5">
@@ -446,7 +450,7 @@ function ModelSheet({ providers, value, onChange, onClose, title, note, confirmS
                         <div className="flex items-center gap-1.5">
                           {option.isDefault && (
                             <span className={clsx("text-[10px] uppercase tracking-wider", active ? "opacity-75" : "text-muted")}>
-                              Default
+                              {t("common.default")}
                             </span>
                           )}
                           {active && <Check size={13} className="shrink-0" />}
