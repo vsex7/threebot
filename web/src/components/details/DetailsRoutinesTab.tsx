@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { ArrowLeft, Clock, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { ModelLabel, ModelPicker, modelDisplayName } from "../ModelPicker";
@@ -13,6 +13,7 @@ import { shellWithCard } from "../../lib/t3Cards";
 import { noteFeature, useT3Features } from "../../lib/t3Extensions";
 import { RichMarkdown } from "../RichMarkdown";
 import { checkRoutineAdvanced, EMPTY_ROUTINE_ADVANCED, RoutineAdvancedFields, type RoutineAdvanced } from "../RoutineAdvancedFields";
+import { useLocale, useT, type MessageKey, type TranslateFn } from "../../i18n";
 
 export function DetailsSection({ title, children, action, headingRef, headingTabIndex }: { title: string; children: React.ReactNode; action?: React.ReactNode; headingRef?: React.Ref<HTMLDivElement>; headingTabIndex?: number }) {
   return (
@@ -39,28 +40,29 @@ export function DetailsRoutinesTab({
   onCreate: () => void;
   routinesOnly: boolean;
 }) {
+  const t = useT();
   return (
     <div className={routinesOnly ? "" : "routine-section"}>
       <DetailsSection
-        title={routinesOnly ? "" : "Routines"}
+        title={routinesOnly ? "" : t("bots.routines.title")}
         action={
           <button
             onClick={onCreate}
             disabled={!bot.projectId}
-            aria-label="New routine"
+            aria-label={t("bots.routines.newAria")}
             className="flex min-h-9 items-center gap-1 text-fg disabled:opacity-40"
           >
-            <Plus size={14} /> New
+            <Plus size={14} /> {t("common.new")}
           </button>
         }
       >
         {tasks.length === 0 ? (
           <div className={clsx("rounded-2xl px-3.5 py-3 leading-relaxed text-muted", routinesOnly ? "flex min-h-[calc(100dvh-322px)] items-center justify-center text-center text-[18px]" : "bg-card text-[13px]")}>
-            Routines are recurring tasks this Bot runs on a schedule. Ask it in chat to set one up.
+            {t("bots.routines.empty")}
           </div>
         ) : (
           <div className="overflow-hidden rounded-2xl bg-card">
-            {tasks.map((t) => <RoutineRow key={t.id} task={t} onOpen={() => onOpenRoutine(t.id)} />)}
+            {tasks.map((task) => <RoutineRow key={task.id} task={task} onOpen={() => onOpenRoutine(task.id)} />)}
           </div>
         )}
       </DetailsSection>
@@ -69,6 +71,7 @@ export function DetailsRoutinesTab({
 }
 
 export function RoutineRow({ task, onOpen }: { task: ScheduledTask; onOpen: () => void }) {
+  const t = useT();
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
   const [error, setError] = useState("");
@@ -92,13 +95,14 @@ export function RoutineRow({ task, onOpen }: { task: ScheduledTask; onOpen: () =
   // One line, most specific first: a run state this gateway cannot vouch for comes before anything
   // that would present an old run as current, then what the user decided (policy, pause), then a
   // verified streak, and only then T3's dispatch status, which says nothing about the outcome.
-  const stateText = needsAttention ? "Needs attention · "
-    : stale && !!knownRun ? "Run state unavailable · "
-      : task.blockedByPolicy ? "Blocked · "
-        : !task.enabled ? "Paused · "
-          : streak >= REPEATED_FAILURE_THRESHOLD ? `${streak} observed failures · `
-            : failed ? "Failed · "
+  const statusLabel = needsAttention ? t("bots.routines.statusNeedsAttention")
+    : stale && !!knownRun ? t("bots.routines.runStateUnavailable")
+      : task.blockedByPolicy ? t("common.blocked")
+        : !task.enabled ? t("common.paused")
+          : streak >= REPEATED_FAILURE_THRESHOLD ? t("bots.routines.failureStreak", { count: streak })
+            : failed ? t("bots.routines.statusFailed")
               : "";
+  const stateText = statusLabel ? `${statusLabel} · ` : "";
   const showingFailure = !needsAttention && !(stale && !!knownRun) && !task.blockedByPolicy && task.enabled && (streak >= REPEATED_FAILURE_THRESHOLD || failed);
   const stateTone = needsAttention ? "text-attention" : showingFailure ? "text-danger" : "text-muted";
   const toggle = async (enabled: boolean) => {
@@ -106,13 +110,13 @@ export function RoutineRow({ task, onOpen }: { task: ScheduledTask; onOpen: () =
     busy.current = true;
     setPending(true); setError("");
     try { await changeRoutineEnabled(task, enabled); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn't update this routine"); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : t("bots.routines.updateError")); }
     finally { busy.current = false; setPending(false); }
   };
   return <div className="border-b border-line last:border-0">
     <div className="flex items-center gap-3 px-3.5 py-2.5">
       <button onClick={onOpen} className="min-w-0 flex-1 text-left hover:text-muted"><span className="block truncate text-[13.5px]">{task.title}</span><span className={clsx("block text-[12px]", stateTone)}>{stateText}{scheduleText(task, timezone)}</span></button>
-      <span className={pending ? "opacity-50" : ""}><Switch checked={task.enabled} disabled={pending} busy={pending} onChange={(v) => void toggle(v)} label={`Routine enabled: ${task.title}`} /></span>
+      <span className={pending ? "opacity-50" : ""}><Switch checked={task.enabled} disabled={pending} busy={pending} onChange={(v) => void toggle(v)} label={t("bots.routines.enabledSwitchAria", { title: task.title })} /></span>
     </div>
     {error && <p role="alert" className="px-3.5 pb-2 text-[12px] text-danger">{error}</p>}
   </div>;
@@ -136,16 +140,23 @@ function sameRoutineAdvanced(a: RoutineAdvanced, b: RoutineAdvanced): boolean {
     && a.fallbackModels.length === b.fallbackModels.length
     && a.fallbackModels.every((item, idx) => item.instanceId === b.fallbackModels[idx]?.instanceId && item.model === b.fallbackModels[idx]?.model);
 }
-const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const WEEKDAY_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const SCHEDULE_KINDS = [{ type: "interval", label: "Every" }, { type: "fixed_time", label: "Daily & weekly" }, { type: "once", label: "Once" }] as const;
-const UNIT_LABELS: Record<RoutineScheduleUnit, string> = { seconds: "Seconds", minutes: "Minutes", hours: "Hours", days: "Days" };
+const SCHEDULE_KINDS = [
+  { type: "interval", labelKey: "bots.routines.scheduleEvery" },
+  { type: "fixed_time", labelKey: "bots.routines.scheduleDailyWeekly" },
+  { type: "once", labelKey: "bots.routines.scheduleOnce" },
+] as const;
+const UNIT_LABEL_KEYS: Record<RoutineScheduleUnit, MessageKey> = {
+  seconds: "bots.routines.unitSeconds",
+  minutes: "bots.routines.unitMinutes",
+  hours: "bots.routines.unitHours",
+  days: "bots.routines.unitDays",
+};
 const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
 
 /** The draft as T3 would store it, or why it cannot be stored yet: a form still being typed is not an error shown on open. */
-function asSchedule(draft: RoutineScheduleDraft, stored: RoutineScheduleInput): { schedule: RoutineSchedule } | { error: string } {
+function asSchedule(draft: RoutineScheduleDraft, stored: RoutineScheduleInput, t: TranslateFn): { schedule: RoutineSchedule } | { error: string } {
   try { return { schedule: routineScheduleFromDraft(draft, stored) }; }
-  catch (cause) { return { error: cause instanceof Error ? cause.message : "Choose a valid schedule." }; }
+  catch (cause) { return { error: cause instanceof Error ? cause.message : t("bots.routines.invalidScheduleError") }; }
 }
 
 /** A draft of another kind, starting from what the stored schedule already says where that still makes sense. */
@@ -159,9 +170,10 @@ function scheduleKindDraft(type: RoutineScheduleDraft["type"], stored: RoutineSc
 
 /** The one question an editor asks before a draft is thrown away; its buttons are its own, so Escape keeps it open. */
 function DiscardChanges({ boxRef, busy, onKeep, onDiscard }: { boxRef: React.Ref<HTMLDivElement>; busy: boolean; onKeep: () => void; onDiscard: () => void }) {
+  const t = useT();
   return <div ref={boxRef} className="mt-2 rounded-xl bg-elevated px-3 py-2 text-[12.5px]">
-    <p>Discard changes?</p>
-    <div className="mt-2 flex flex-wrap gap-2"><Pill variant="soft" onClick={onKeep}>Keep editing</Pill><Pill variant="danger" disabled={busy} onClick={onDiscard}>Discard</Pill></div>
+    <p>{t("common.discardChanges")}</p>
+    <div className="mt-2 flex flex-wrap gap-2"><Pill variant="soft" onClick={onKeep}>{t("common.keepEditing")}</Pill><Pill variant="danger" disabled={busy} onClick={onDiscard}>{t("common.discard")}</Pill></div>
   </div>;
 }
 
@@ -181,6 +193,10 @@ function errorPreview(error: string): string | null {
 }
 
 export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bot; task: ScheduledTask; onBack: () => void; onEdit: () => void; leaveRef?: { current: ((next: () => void) => void) | null } }) {
+  const t = useT();
+  const { meta } = useLocale();
+  const weekdayShort = useMemo(() => EVERY_DAY.map((day) => new Intl.DateTimeFormat(meta.bcp47, { weekday: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2024, 0, 7 + day)))), [meta.bcp47]);
+  const weekdayLong = useMemo(() => EVERY_DAY.map((day) => new Intl.DateTimeFormat(meta.bcp47, { weekday: "long", timeZone: "UTC" }).format(new Date(Date.UTC(2024, 0, 7 + day)))), [meta.bcp47]);
   const [confirm, setConfirm] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   const busy = useRef(false);
@@ -233,7 +249,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
   const records = useApp((s) => s.routineAlerts);
   const owner = routineOwner(task, Object.values(bots), records);
   const ambiguous = owner.kind === "ambiguous";
-  const nameOf = (selection: ModelSelection | null | undefined) => modelDisplayName(selection, providers) || "its model";
+  const nameOf = (selection: ModelSelection | null | undefined) => modelDisplayName(selection, providers) || t("bots.routines.itsModel");
   const model = destination === "own" ? ownThread?.modelSelection ?? task.modelSelection ?? null : destination === "chat" ? chatModel : task.modelSelection ?? null;
   // A run in progress owns the thread until it ends; moving the routine then is a change nobody asked for.
   const running = task.lastRunStatus === "running";
@@ -306,7 +322,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     confirmBox.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, [confirmBack]);
   // The draft the form holds right now, as T3 would store it; a draft that is not a schedule yet counts as changed.
-  const draftSchedule = editor === "schedule" && scheduleDraft && task.schedule.type !== "webhook" ? asSchedule(scheduleDraft, task.schedule) : null;
+  const draftSchedule = editor === "schedule" && scheduleDraft && task.schedule.type !== "webhook" ? asSchedule(scheduleDraft, task.schedule, t) : null;
   const scheduleDirty = !!draftSchedule && (!("schedule" in draftSchedule) || !routineScheduleSame(draftSchedule.schedule, task.schedule));
   const advancedDirty = editor === "advanced" && !sameRoutineAdvanced(advancedDraft, routineAdvancedOf(task));
   const dirty = editor === "title" ? titleDraft.trim() !== task.title : editor === "instruction" ? promptDraft.trim() !== task.prompt : editor === "advanced" ? advancedDirty : scheduleDirty;
@@ -356,7 +372,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     let schedule: RoutineSchedule | undefined;
     if (editor === "schedule") {
       if (!scheduleDraft) return;
-      const next = asSchedule(scheduleDraft, task.schedule);
+      const next = asSchedule(scheduleDraft, task.schedule, t);
       if (!("schedule" in next)) { setEditError(next.error); focusEditor("schedule"); return; }
       schedule = next.schedule;
     }
@@ -370,8 +386,8 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
         gateTimeoutSeconds: checked.value.gateTimeoutSeconds,
       };
     }
-    if (title !== undefined && !title.trim()) { setEditError("Enter a routine name."); titleField.current?.focus(); return; }
-    if (prompt !== undefined && !prompt.trim()) { setEditError("Enter the routine’s instructions."); promptField.current?.focus(); return; }
+    if (title !== undefined && !title.trim()) { setEditError(t("bots.routines.enterNameError")); titleField.current?.focus(); return; }
+    if (prompt !== undefined && !prompt.trim()) { setEditError(t("bots.routines.enterInstructionsError")); promptField.current?.focus(); return; }
     busy.current = true; setSavingEdit(true);
     try {
       const baseline = openedTask.current ?? task;
@@ -383,7 +399,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
         if (droppedFallbacks || droppedGate) {
           if (droppedFallbacks) noteFeature("routineFallbackModels", "unsupported");
           if (droppedGate) noteFeature("routineGateScript", "unsupported");
-          setEditError("This T3 Code version didn't save those advanced routine options. Update T3 Code to use fallback models or gate scripts.");
+          setEditError(t("bots.routines.advancedUnsupportedError"));
           refocusEditor.current = true;
           return;
         }
@@ -395,11 +411,11 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
       setDiscarding(false); afterDiscard.current = null;
       focusAfter.current = editor;
       setEditor(null);
-      announce(editor === "title" ? "Title updated." : editor === "instruction" ? "Instructions updated." : editor === "advanced" ? "Advanced options updated." : "Schedule updated.");
+      announce(editor === "title" ? t("bots.routines.titleUpdated") : editor === "instruction" ? t("bots.routines.instructionsUpdated") : editor === "advanced" ? t("bots.routines.advancedUpdated") : t("bots.routines.scheduleUpdated"));
     } catch (cause) {
       // Advance the baseline to the latest version in the store so a second Save after reviewing a conflict goes through.
-      openedTask.current = useApp.getState().tasks.find((t) => t.id === task.id && (t.environmentId ?? "") === (task.environmentId ?? "")) ?? task;
-      setEditError(cause instanceof Error ? cause.message : "Couldn't save this change.");
+      openedTask.current = useApp.getState().tasks.find((item) => item.id === task.id && (item.environmentId ?? "") === (task.environmentId ?? "")) ?? task;
+      setEditError(cause instanceof Error ? cause.message : t("bots.routines.saveError"));
       refocusEditor.current = true;
     } finally { busy.current = false; setSavingEdit(false); }
   };
@@ -442,7 +458,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     busy.current = true;
     setPending(label); setError(""); setErrorAt(label === "model" ? "card" : "page");
     try { await work(); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn't update this routine"); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : t("bots.routines.updateError")); }
     finally { busy.current = false; setPending(null); }
   };
   // In the chat, the chat owns the model: the move needs its own step, and the sheet asks for it.
@@ -450,19 +466,19 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     if (destination === "chat") return;
     void action("model", async () => {
       await setRoutineModel(task, bot, selection);
-      announce(`Model set to ${nameOf(selection)}.`);
+      announce(t("bots.routines.modelSetAnnouncement", { model: nameOf(selection) }));
     });
   };
   // The sheet owns this step: it stays open, with the pick, until the move really worked.
   const moveOut = async (selection: ModelSelection, recovering = false) => {
-    if (busy.current) throw new Error("Another change is already in progress.");
+    if (busy.current) throw new Error(t("bots.routines.changeInProgressError"));
     busy.current = true;
     setPending("move"); setError(""); setRecoveryError("");
     if (recovering) { changingTo.current = modelKeyOf(selection); movingFromCard.current = true; }
     try {
       const saved = await setRoutineModel(task, bot, selection);
       if (recovering && saved) noteModelChanged(selection);
-      announce(`Moved to its own conversation on ${nameOf(selection)}.`);
+      announce(t("bots.routines.movedToOwnAnnouncement", { model: nameOf(selection) }));
     } catch (cause) {
       // Nothing moved, so the next destination change is not this card's.
       movingFromCard.current = false;
@@ -473,7 +489,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     void action("back", async () => {
       await moveRoutineToChat(task, bot);
       setConfirmBack(false);
-      announce("Back in the chat. Its old conversation is still open.");
+      announce(t("bots.routines.movedBackAnnouncement"));
     });
   };
   // Only a save that really landed for this routine, with no move to another routine in between, is a confirmation.
@@ -490,7 +506,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     busy.current = true;
     setPending("recover"); setRecoveryError("");
     try { await work(); }
-    catch (cause) { setRecoveryError(cause instanceof Error ? cause.message : "Couldn't update this routine"); }
+    catch (cause) { setRecoveryError(cause instanceof Error ? cause.message : t("bots.routines.updateError")); }
     finally { busy.current = false; setPending(null); }
   };
   // A different model is the first thing to try; it never runs the routine, so the test stays an explicit step.
@@ -500,7 +516,7 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
       changingTo.current = modelKeyOf(selection);
       try {
         const saved = await setRoutineModel(task, bot, selection);
-        if (saved && noteModelChanged(selection)) announce(`Model set to ${nameOf(selection)}.`);
+        if (saved && noteModelChanged(selection)) announce(t("bots.routines.modelSetAnnouncement", { model: nameOf(selection) }));
       } finally { changingTo.current = null; }
     });
   };
@@ -508,8 +524,8 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
   const runTest = () => action("test", async () => {
     await testRoutine(task);
     setChangedTo(null);
-    if (destination === "own" && task.threadId) toast("Test run started in its own conversation.", { href: "#", label: "Open", open: () => selectThread(bot, task.threadId!) });
-    else if (destination !== "chat") toast("Test run started in a new thread.");
+    if (destination === "own" && task.threadId) toast(t("bots.routines.testStartedOwnToast"), { href: "#", label: t("common.open"), open: () => selectThread(bot, task.threadId!) });
+    else if (destination !== "chat") toast(t("bots.routines.testStartedNewToast"));
   });
   const viewHistory = () => {
     const node = historyHeading.current;
@@ -519,142 +535,142 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     node.focus({ preventScroll: true });
   };
   const destinationNote = destination === "chat"
-    ? `Runs with the model of ${bot.name}’s chat. Change it there and this routine follows.`
+    ? t("bots.routines.destChat", { bot: bot.name })
     : destination === "own"
       ? !ownThread?.latestRunId
-        ? `Runs on ${nameOf(model)} in its own conversation. Nothing there until the first run.`
+        ? t("bots.routines.destOwnEmpty", { model: nameOf(model) })
         : ownThread.archivedAt
-          ? `Runs on ${nameOf(model)} in its own conversation.`
-          : `Runs on ${nameOf(model)} in its own conversation. ${bot.name}’s chat gets a one-line summary.`
+          ? t("bots.routines.destOwnArchived", { model: nameOf(model) })
+          : t("bots.routines.destOwn", { model: nameOf(model), bot: bot.name })
       : destination === "own-pending"
-        ? "The first run starts its own conversation with this model."
+        ? t("bots.routines.destOwnPending")
         : (task.runCount ?? 0) > 0
-          ? `Each run starts a new thread with this model. ${bot.name}’s chat gets a one-line summary.`
-          : "Each run starts a new thread with this model.";
+          ? t("bots.routines.destNewThreadWithSummary", { bot: bot.name })
+          : t("bots.routines.destNewThread");
   const freshNote = mode === "fresh_session"
     ? destination === "chat"
-      ? `Each run starts a fresh session instead of re-reading the whole chat. ${bot.name} keeps its memory and files, and your next message carries on from the run.`
-      : "Each run starts a fresh session instead of re-reading the earlier runs."
+      ? t("bots.routines.freshChat", { bot: bot.name })
+      : t("bots.routines.freshOwn")
     : destination === "chat"
-      ? "Each run continues the conversation, re-reading the chat so far."
-      : "Each run continues the conversation, re-reading the earlier runs.";
+      ? t("bots.routines.continueChat")
+      : t("bots.routines.continueOwn");
   // A routine T3 accepted with a sub-minute or non-minute interval keeps its exact seconds unit in the form instead of being rounded.
   const intervalUnits: RoutineScheduleUnit[] = (scheduleDraft?.type === "interval" && scheduleDraft.unit === "seconds") || (task.schedule.type === "interval" && task.schedule.everyMs % 60_000 !== 0) ? ["minutes", "hours", "days", "seconds"] : ["minutes", "hours", "days"];
-  const weekdayNote = !scheduleDraft || scheduleDraft.type !== "fixed_time" ? "" : scheduleDraft.weekdays.length === EVERY_DAY.length ? "Every day" : scheduleDraft.weekdays.length === 0 ? "Choose at least one day." : scheduleDraft.weekdays.slice().sort((a, b) => a - b).map((day) => WEEKDAY_LONG[day]).join(", ");
+  const weekdayNote = !scheduleDraft || scheduleDraft.type !== "fixed_time" ? "" : scheduleDraft.weekdays.length === EVERY_DAY.length ? t("bots.routines.everyDay") : scheduleDraft.weekdays.length === 0 ? t("bots.routines.chooseOneDay") : scheduleDraft.weekdays.slice().sort((a, b) => a - b).map((day) => weekdayLong[day]).join(", ");
   const editorFooter = (centered = false) => <>
-    <div className={clsx("mt-2 flex flex-wrap gap-2", centered && "justify-center")}><Pill disabled={savingEdit || discarding} onClick={() => void saveEdit()}>{savingEdit ? "Saving…" : "Save"}</Pill><Pill variant="soft" disabled={savingEdit} onClick={() => requestClose()}>Cancel</Pill></div>
+    <div className={clsx("mt-2 flex flex-wrap gap-2", centered && "justify-center")}><Pill disabled={savingEdit || discarding} onClick={() => void saveEdit()}>{savingEdit ? t("common.saving") : t("common.save")}</Pill><Pill variant="soft" disabled={savingEdit} onClick={() => requestClose()}>{t("common.cancel")}</Pill></div>
     {discarding && <DiscardChanges boxRef={discardBox} busy={savingEdit} onKeep={keepEditing} onDiscard={discardChanges} />}
     {editError && <p role="alert" id={`${editIds}-error`} className="mt-2 break-words text-[12px] text-danger">{editError}</p>}
-    {running && <p className="mt-2 text-[12px] text-muted">Changes apply to future runs.</p>}
+    {running && <p className="mt-2 text-[12px] text-muted">{t("bots.routines.changesApplyFuture")}</p>}
   </>;
   return <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 pb-6">
-    <div className="routine-detail-back mb-3 flex items-center gap-2"><IconButton onClick={() => requestClose(onBack)} aria-label="Back to routines"><ArrowLeft size={16} /></IconButton><span className="text-[14px] font-medium">Routine</span></div>
+    <div className="routine-detail-back mb-3 flex items-center gap-2"><IconButton onClick={() => requestClose(onBack)} aria-label={t("bots.routines.backAria")}><ArrowLeft size={16} /></IconButton><span className="text-[14px] font-medium">{t("bots.routines.singular")}</span></div>
     <div className="mb-4 flex flex-col items-center gap-2 pt-2 text-center"><span className="grid size-12 place-items-center rounded-2xl bg-card text-muted"><Clock size={20} /></span>{editor === "title" ? <div className="w-full" aria-busy={savingEdit || undefined}>
-      <input ref={titleField} disabled={savingEdit} aria-label="Routine name" aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={titleDraft} onChange={(event) => { setTitleDraft(event.target.value); setEditError(""); }} onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void saveEdit(); } }} className="w-full rounded-xl bg-card px-3 py-2 text-center text-[16px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-accent" />
+      <input ref={titleField} disabled={savingEdit} aria-label={t("bots.routines.nameAria")} aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={titleDraft} onChange={(event) => { setTitleDraft(event.target.value); setEditError(""); }} onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void saveEdit(); } }} className="w-full rounded-xl bg-card px-3 py-2 text-center text-[16px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-accent" />
       {editorFooter(true)}
-    </div> : <button ref={titleAction} type="button" aria-label="Edit title" onClick={() => openEditor("title")} className="flex max-w-full items-center gap-1.5 rounded-lg px-2 text-[16px] font-medium hover:bg-hover"><span className="[overflow-wrap:anywhere]">{task.title}</span><Pencil size={12} aria-hidden="true" className="mt-0.5 shrink-0 text-muted" /></button>}<div className="text-[13px] text-muted">{!task.enabled && "Paused · "}{scheduleText(task, timezone)}</div></div>
+    </div> : <button ref={titleAction} type="button" aria-label={t("bots.routines.editTitleAria")} onClick={() => openEditor("title")} className="flex max-w-full items-center gap-1.5 rounded-lg px-2 text-[16px] font-medium hover:bg-hover"><span className="[overflow-wrap:anywhere]">{task.title}</span><Pencil size={12} aria-hidden="true" className="mt-0.5 shrink-0 text-muted" /></button>}<div className="text-[13px] text-muted">{!task.enabled && `${t("common.paused")} · `}{scheduleText(task, timezone)}</div></div>
     <div className="mb-5 flex flex-wrap justify-center gap-2">
-      <Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => void action("state", () => changeRoutineEnabled(task, !task.enabled))}>{pending === "state" ? "Saving…" : task.enabled ? "Pause" : "Resume"}</Pill>
-      <Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => requestClose(onEdit)}>Edit in chat</Pill>
-      {task.schedule.type !== "webhook" && <Pill disabled={!!pending || savingEdit || task.lastRunStatus === "running"} onClick={() => void runTest()}><Play size={12} fill="currentColor" />{pending === "test" || task.lastRunStatus === "running" ? "Running…" : "Test"}</Pill>}
+      <Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => void action("state", () => changeRoutineEnabled(task, !task.enabled))}>{pending === "state" ? t("common.saving") : task.enabled ? t("bots.routines.pause") : t("bots.routines.resume")}</Pill>
+      <Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => requestClose(onEdit)}>{t("bots.routines.editInChat")}</Pill>
+      {task.schedule.type !== "webhook" && <Pill disabled={!!pending || savingEdit || task.lastRunStatus === "running"} onClick={() => void runTest()}><Play size={12} fill="currentColor" />{pending === "test" || task.lastRunStatus === "running" ? t("bots.routines.statusRunning") : t("bots.routines.test")}</Pill>}
     </div>
     {error && errorAt === "page" && <p role="alert" id="routine-error" className="mb-4 break-words text-[13px] text-danger">{error}</p>}
-    {task.blockedByPolicy && <p role="status" className="mb-4 break-words rounded-2xl bg-card px-3.5 py-3 text-[13px]">This routine can’t run: {task.blockedByPolicy}</p>}
+    {task.blockedByPolicy && <p role="status" className="mb-4 break-words rounded-2xl bg-card px-3.5 py-3 text-[13px]">{t("bots.routines.blockedByPolicy", { reason: task.blockedByPolicy })}</p>}
     {ambiguous && <div className="mb-4 rounded-2xl bg-card px-3.5 py-3 text-[13px]">
-      <p className="text-muted">Bot association unavailable. This project is shared, so nothing proves which Bot owns this routine.</p>
-      <button type="button" disabled={!!pending} onClick={() => void action("link", async () => { await updateRoutineAlerts(task.id, { bot: bot.slug }); announce(`Linked to ${bot.name}.`); })} className="mt-1 flex min-h-10 items-center text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{pending === "link" ? "Linking…" : `Link it to ${bot.name}`}</button>
+      <p className="text-muted">{t("bots.routines.ambiguousNote")}</p>
+      <button type="button" disabled={!!pending} onClick={() => void action("link", async () => { await updateRoutineAlerts(task.id, { bot: bot.slug }); announce(t("bots.routines.linkedAnnouncement", { bot: bot.name })); })} className="mt-1 flex min-h-10 items-center text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{pending === "link" ? t("bots.routines.linking") : t("bots.routines.linkToBot", { bot: bot.name })}</button>
     </div>}
     {(showFailure || changedTo) && <section aria-labelledby={failureHeadingId} className="mb-4 rounded-2xl bg-card px-3.5 py-3 text-[13px]">
       <h3 id={failureHeadingId} className={clsx("font-medium", showFailure ? "text-danger" : "text-fg")}>
-        {repeated ? `${streak} observed runs failed in a row` : showFailure ? running ? "Previous run failed" : "Last run failed" : "Model updated"}
+        {repeated ? t("bots.routines.failedInARow", { count: streak }) : showFailure ? running ? t("bots.routines.previousRunFailed") : t("bots.routines.lastRunFailed") : t("bots.routines.modelUpdated")}
       </h3>
-      {repeated && <p className="mt-0.5 text-[12px] text-muted">Some history may be missing.</p>}
+      {repeated && <p className="mt-0.5 text-[12px] text-muted">{t("bots.routines.historyIncomplete")}</p>}
       {showFailure && lastRunError && <>
         <p className="mt-1 whitespace-pre-wrap text-[12px] text-muted [overflow-wrap:anywhere]">{errorExpanded ? lastRunError : errorPreview(lastRunError) ?? lastRunError}</p>
-        {errorPreview(lastRunError) && <button type="button" aria-expanded={errorExpanded} onClick={() => setErrorExpanded((open) => !open)} className="mt-1 flex min-h-10 items-center text-[12px] text-fg hover:underline max-sm:min-h-11">{errorExpanded ? "Show less" : "Show full error"}</button>}
+        {errorPreview(lastRunError) && <button type="button" aria-expanded={errorExpanded} onClick={() => setErrorExpanded((open) => !open)} className="mt-1 flex min-h-10 items-center text-[12px] text-fg hover:underline max-sm:min-h-11">{errorExpanded ? t("bots.routines.showLess") : t("bots.routines.showFullError")}</button>}
       </>}
       {showFailure && ((repeated && !ambiguous) || local || !!conversation) && <div className="mt-2.5 flex flex-wrap items-center gap-2">
-        {repeated && !ambiguous && <ModelPicker value={model} onChange={tryAnotherModel} title="Model for this routine" note={`A different model answers the next run. ${bot.name}’s chat keeps its model.`} trigger={(open) => <Pill variant="soft" ref={cardAction} onClick={open} disabled={running || busyBlock || !!pending || savingEdit} aria-haspopup="dialog" className="max-sm:min-h-11">Try another model</Pill>} confirmStep={destination === "chat" ? {
-          title: "Move this routine to its own conversation?",
-          describe: () => <>Future runs answer in the routine’s own conversation. {bot.name}’s chat gets a one-line summary and keeps its model.</>,
-          actionLabel: "Move routine",
-          busyLabel: "Moving…",
-          unavailable: running ? "A run is in progress. You can move it when the run finishes." : undefined,
+        {repeated && !ambiguous && <ModelPicker value={model} onChange={tryAnotherModel} title={t("bots.routines.modelPickerTitle")} note={t("bots.routines.tryAnotherModelNote", { bot: bot.name })} trigger={(open) => <Pill variant="soft" ref={cardAction} onClick={open} disabled={running || busyBlock || !!pending || savingEdit} aria-haspopup="dialog" className="max-sm:min-h-11">{t("bots.routines.tryAnotherModel")}</Pill>} confirmStep={destination === "chat" ? {
+          title: t("bots.routines.moveConfirmTitle"),
+          describe: () => <>{t("bots.routines.moveConfirmBody", { bot: bot.name })}</>,
+          actionLabel: t("bots.routines.moveConfirmAction"),
+          busyLabel: t("bots.details.moving"),
+          unavailable: running ? t("bots.routines.moveRunningBlocked") : undefined,
           onConfirm: (selection: ModelSelection) => moveOut(selection, true),
         } : undefined} />}
-        {local && <Pill variant="soft" onClick={viewHistory} className="max-sm:min-h-11">View history</Pill>}
-        {conversation && <Pill variant="soft" onClick={() => selectThread(bot, conversation)} className="max-sm:min-h-11">Open conversation</Pill>}
+        {local && <Pill variant="soft" onClick={viewHistory} className="max-sm:min-h-11">{t("bots.routines.viewHistory")}</Pill>}
+        {conversation && <Pill variant="soft" onClick={() => selectThread(bot, conversation)} className="max-sm:min-h-11">{t("bots.routines.openConversation")}</Pill>}
       </div>}
       {recoveryError && <p role="alert" className="mt-2 break-words text-[12px] text-danger">{recoveryError}</p>}
       {changedTo && <div className="mt-2.5 border-t border-line pt-2.5">
         {task.schedule.type === "webhook"
-          ? <p className="text-[12px] text-muted">Model changed. The next webhook request will run this routine.</p>
+          ? <p className="text-[12px] text-muted">{t("bots.routines.modelChangedWebhook")}</p>
           : <>
-            <p className="text-[12px] text-muted">Model changed. Run a test now?{!task.enabled && " Test runs even while paused."}</p>
-            <Pill ref={runNowAction} className="mt-2 max-sm:min-h-11" disabled={running || !!pending || savingEdit || !!task.blockedByPolicy} onClick={() => void runTest()}>Run now</Pill>
+            <p className="text-[12px] text-muted">{t("bots.routines.modelChangedTest")}{!task.enabled && ` ${t("bots.routines.modelChangedTestPaused")}`}</p>
+            <Pill ref={runNowAction} className="mt-2 max-sm:min-h-11" disabled={running || !!pending || savingEdit || !!task.blockedByPolicy} onClick={() => void runTest()}>{t("bots.routines.runNow")}</Pill>
           </>}
       </div>}
     </section>}
-    <DetailsSection title="Instruction" action={editor === "instruction" ? undefined : <button ref={instructionAction} type="button" aria-label="Edit instruction" onClick={() => openEditor("instruction")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11"><Pencil size={12} aria-hidden="true" /> Edit</button>}>{editor === "instruction" ? <div className="rounded-2xl bg-card px-3.5 py-3" aria-busy={savingEdit || undefined}>
-      <textarea ref={promptField} disabled={savingEdit} aria-label="Routine instructions" aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={promptDraft} onChange={(event) => { setPromptDraft(event.target.value); setEditError(""); }} rows={4} className="min-h-[104px] w-full resize-y bg-transparent text-[13.5px] leading-relaxed outline-none" />
+    <DetailsSection title={t("bots.routines.instructionSection")} action={editor === "instruction" ? undefined : <button ref={instructionAction} type="button" aria-label={t("bots.routines.editInstructionAria")} onClick={() => openEditor("instruction")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11"><Pencil size={12} aria-hidden="true" /> {t("common.edit")}</button>}>{editor === "instruction" ? <div className="rounded-2xl bg-card px-3.5 py-3" aria-busy={savingEdit || undefined}>
+      <textarea ref={promptField} disabled={savingEdit} aria-label={t("bots.routines.instructionsAria")} aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={promptDraft} onChange={(event) => { setPromptDraft(event.target.value); setEditError(""); }} rows={4} className="min-h-[104px] w-full resize-y bg-transparent text-[13.5px] leading-relaxed outline-none" />
       {editorFooter()}
     </div> : <div className="whitespace-pre-wrap break-words rounded-2xl bg-card px-3.5 py-3 text-[13.5px]">{task.prompt}</div>}</DetailsSection>
-    <DetailsSection title="When to run" action={editor === "schedule" || task.schedule.type === "webhook" ? undefined : <button ref={scheduleAction} type="button" aria-label="Edit schedule" onClick={() => openEditor("schedule")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11"><Pencil size={12} aria-hidden="true" /> Edit</button>}>{editor === "schedule" && scheduleDraft ? <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]" aria-busy={savingEdit || undefined}>
+    <DetailsSection title={t("bots.routines.scheduleSection")} action={editor === "schedule" || task.schedule.type === "webhook" ? undefined : <button ref={scheduleAction} type="button" aria-label={t("bots.routines.editScheduleAria")} onClick={() => openEditor("schedule")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11"><Pencil size={12} aria-hidden="true" /> {t("common.edit")}</button>}>{editor === "schedule" && scheduleDraft ? <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]" aria-busy={savingEdit || undefined}>
       <fieldset ref={scheduleFields} disabled={savingEdit} className="min-w-0" aria-describedby={editError ? `${editIds}-error` : undefined}>
-        <legend className="mb-1.5 text-[12px] text-muted">Schedule</legend>
-        <div className="flex flex-col">{SCHEDULE_KINDS.map((kind) => <label key={kind.type} className="flex min-h-11 cursor-pointer items-center gap-2 max-sm:min-h-11"><input type="radio" disabled={savingEdit} name={`${editIds}-kind`} className="size-4 accent-[var(--accent)]" checked={scheduleDraft.type === kind.type} onChange={() => { setScheduleDraft(scheduleKindDraft(kind.type, task.schedule)); setEditError(""); }} /><span>{kind.label}</span></label>)}</div>
+        <legend className="mb-1.5 text-[12px] text-muted">{t("bots.routines.scheduleLegend")}</legend>
+        <div className="flex flex-col">{SCHEDULE_KINDS.map((kind) => <label key={kind.type} className="flex min-h-11 cursor-pointer items-center gap-2 max-sm:min-h-11"><input type="radio" disabled={savingEdit} name={`${editIds}-kind`} className="size-4 accent-[var(--accent)]" checked={scheduleDraft.type === kind.type} onChange={() => { setScheduleDraft(scheduleKindDraft(kind.type, task.schedule)); setEditError(""); }} /><span>{t(kind.labelKey)}</span></label>)}</div>
       </fieldset>
       {scheduleDraft.type === "interval" && <div className="mt-2 flex items-center gap-2">
-        <input type="number" disabled={savingEdit} inputMode="numeric" min={1} step={1} aria-label="How often" aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.amount} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, amount: event.target.value }); setEditError(""); }} className="min-h-11 w-20 rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" />
-        <select disabled={savingEdit} aria-label="Unit" value={scheduleDraft.unit} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, unit: event.target.value as RoutineScheduleUnit }); setEditError(""); }} className="min-h-11 min-w-0 flex-1 rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11">{intervalUnits.map((unit) => <option key={unit} value={unit}>{UNIT_LABELS[unit]}</option>)}</select>
+        <input type="number" disabled={savingEdit} inputMode="numeric" min={1} step={1} aria-label={t("bots.routines.howOftenAria")} aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.amount} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, amount: event.target.value }); setEditError(""); }} className="min-h-11 w-20 rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" />
+        <select disabled={savingEdit} aria-label={t("bots.routines.unitAria")} value={scheduleDraft.unit} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, unit: event.target.value as RoutineScheduleUnit }); setEditError(""); }} className="min-h-11 min-w-0 flex-1 rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11">{intervalUnits.map((unit) => <option key={unit} value={unit}>{t(UNIT_LABEL_KEYS[unit])}</option>)}</select>
       </div>}
       {scheduleDraft.type === "fixed_time" && <div className="mt-2 space-y-2">
-        <input type="time" disabled={savingEdit} aria-label="Time" aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.timeOfDay} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, timeOfDay: event.target.value }); setEditError(""); }} className="min-h-11 w-full rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" />
+        <input type="time" disabled={savingEdit} aria-label={t("bots.routines.timeAria")} aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.timeOfDay} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, timeOfDay: event.target.value }); setEditError(""); }} className="min-h-11 w-full rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" />
         <fieldset disabled={savingEdit} className="min-w-0">
-          <legend className="mb-1 text-[12px] text-muted">Repeat on</legend>
-          <div className="flex flex-wrap gap-1">{WEEKDAY_SHORT.map((label, day) => { const on = scheduleDraft.weekdays.includes(day); return <label key={label} className={clsx("flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-xl text-[12px] transition-colors focus-within:ring-2 focus-within:ring-accent max-sm:min-h-11", on ? "bg-pill text-pill-fg" : "bg-elevated text-fg hover:bg-hover")}><input type="checkbox" disabled={savingEdit} className="sr-only" aria-label={WEEKDAY_LONG[day]} checked={on} onChange={() => { setScheduleDraft({ ...scheduleDraft, weekdays: on ? scheduleDraft.weekdays.filter((value) => value !== day) : [...scheduleDraft.weekdays, day] }); setEditError(""); }} /><span aria-hidden="true">{label}</span></label>; })}</div>
+          <legend className="mb-1 text-[12px] text-muted">{t("bots.routines.repeatOn")}</legend>
+          <div className="flex flex-wrap gap-1">{weekdayShort.map((label, day) => { const on = scheduleDraft.weekdays.includes(day); return <label key={day} className={clsx("flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-xl text-[12px] transition-colors focus-within:ring-2 focus-within:ring-accent max-sm:min-h-11", on ? "bg-pill text-pill-fg" : "bg-elevated text-fg hover:bg-hover")}><input type="checkbox" disabled={savingEdit} className="sr-only" aria-label={weekdayLong[day]} checked={on} onChange={() => { setScheduleDraft({ ...scheduleDraft, weekdays: on ? scheduleDraft.weekdays.filter((value) => value !== day) : [...scheduleDraft.weekdays, day] }); setEditError(""); }} /><span aria-hidden="true">{label}</span></label>; })}</div>
           <p className="mt-1 text-[12px] text-muted">{weekdayNote}</p>
         </fieldset>
-        <p className="text-[12px] text-muted">Uses the T3 server’s clock and daylight saving rules.</p>
+        <p className="text-[12px] text-muted">{t("bots.routines.serverClockNote")}</p>
       </div>}
-      {scheduleDraft.type === "once" && <div className="mt-2"><input type="datetime-local" disabled={savingEdit} aria-label="Date and time" aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.local} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, local: event.target.value }); setEditError(""); }} className="min-h-11 w-full rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" /></div>}
+      {scheduleDraft.type === "once" && <div className="mt-2"><input type="datetime-local" disabled={savingEdit} aria-label={t("bots.routines.dateTimeAria")} aria-invalid={editError ? true : undefined} aria-describedby={editError ? `${editIds}-error` : undefined} value={scheduleDraft.local} onChange={(event) => { setScheduleDraft({ ...scheduleDraft, local: event.target.value }); setEditError(""); }} className="min-h-11 w-full rounded-xl bg-elevated px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent max-sm:min-h-11" /></div>}
       {editorFooter()}
-    </div> : <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]">{scheduleText(task, timezone)}{!task.enabled && <p className="mt-1 text-muted">{task.schedule.type === "webhook" ? "Paused. Webhook deliveries will not dispatch work." : "Paused. Scheduled runs are off; Test still dispatches work."}</p>}{task.schedule.type === "fixed_time" && <p className="mt-1 text-[12px] text-muted">Uses the T3 server’s clock and daylight saving rules. Changing your display timezone does not change this schedule.</p>}</div>}</DetailsSection>
-    <DetailsSection title="Where it runs"><div role="group" aria-label="Where it runs" className={clsx("rounded-2xl bg-card px-3.5 py-3 text-[13px]", busyBlock && "opacity-60")} aria-busy={busyBlock || undefined}>
+    </div> : <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]">{scheduleText(task, timezone)}{!task.enabled && <p className="mt-1 text-muted">{task.schedule.type === "webhook" ? t("bots.routines.pausedWebhookNote") : t("bots.routines.pausedScheduledNote")}</p>}{task.schedule.type === "fixed_time" && <p className="mt-1 text-[12px] text-muted">{t("bots.routines.fixedTimeServerNote")}</p>}</div>}</DetailsSection>
+    <DetailsSection title={t("bots.routines.whereItRuns")}><div role="group" aria-label={t("bots.routines.whereItRuns")} className={clsx("rounded-2xl bg-card px-3.5 py-3 text-[13px]", busyBlock && "opacity-60")} aria-busy={busyBlock || undefined}>
       {destination === "chat" ? <>
         <div className="flex min-w-0 items-center gap-2"><ModelLabel value={chatModel} wrap /></div>
         <p id="routine-destination-note" className="mt-1 text-[12px] leading-relaxed text-muted">{destinationNote}</p>
-        <ModelPicker value={chatModel} onChange={chooseModel} trigger={(open) => <button ref={modelAction} type="button" onClick={open} disabled={running} aria-haspopup="dialog" aria-describedby={`routine-destination-note${error && errorAt === "card" ? " routine-error" : ""}`} className="mt-1 flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">Use its own model…</button>} title="Model for this routine" note={`A model of its own means a conversation of its own. ${bot.name}’s chat keeps its model.`} confirmStep={{
-          title: "Move this routine to its own conversation?",
-          describe: () => <>Future runs answer in the routine’s own conversation. {bot.name}’s chat gets a one-line summary and keeps its model.</>,
-          actionLabel: "Move routine",
-          busyLabel: "Moving…",
-          unavailable: running ? "A run is in progress. You can move it when the run finishes." : undefined,
+        <ModelPicker value={chatModel} onChange={chooseModel} trigger={(open) => <button ref={modelAction} type="button" onClick={open} disabled={running} aria-haspopup="dialog" aria-describedby={`routine-destination-note${error && errorAt === "card" ? " routine-error" : ""}`} className="mt-1 flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{t("bots.routines.useOwnModel")}</button>} title={t("bots.routines.modelPickerTitle")} note={t("bots.routines.ownModelNote", { bot: bot.name })} confirmStep={{
+          title: t("bots.routines.moveConfirmTitle"),
+          describe: () => <>{t("bots.routines.moveConfirmBody", { bot: bot.name })}</>,
+          actionLabel: t("bots.routines.moveConfirmAction"),
+          busyLabel: t("bots.details.moving"),
+          unavailable: running ? t("bots.routines.moveRunningBlocked") : undefined,
           onConfirm: moveOut,
         }} />
       </> : <>
-        <ModelPicker value={model} onChange={chooseModel} triggerRef={picker} triggerClassName="min-h-11" describedBy={`routine-destination-note${error && errorAt === "card" ? " routine-error" : ""}`} title="Model for this routine" />
+        <ModelPicker value={model} onChange={chooseModel} triggerRef={picker} triggerClassName="min-h-11" describedBy={`routine-destination-note${error && errorAt === "card" ? " routine-error" : ""}`} title={t("bots.routines.modelPickerTitle")} />
         <p id="routine-destination-note" className="mt-1 text-[12px] leading-relaxed text-muted">{destinationNote}</p>
       </>}
       {destination === "own" && <div className="mt-1 flex flex-wrap items-center gap-x-4">
-        {!!ownThread?.latestRunId && <button type="button" className="flex min-h-10 items-center text-[13px] text-fg hover:underline max-sm:min-h-11" onClick={() => { if (task.threadId) selectThread(bot, task.threadId); }}>Open conversation</button>}
-        <button ref={backAction} type="button" onClick={() => setConfirmBack(true)} disabled={running} className="flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">Move it back to the chat</button>
+        {!!ownThread?.latestRunId && <button type="button" className="flex min-h-10 items-center text-[13px] text-fg hover:underline max-sm:min-h-11" onClick={() => { if (task.threadId) selectThread(bot, task.threadId); }}>{t("bots.routines.openConversation")}</button>}
+        <button ref={backAction} type="button" onClick={() => setConfirmBack(true)} disabled={running} className="flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{t("bots.routines.moveBackLink")}</button>
       </div>}
-      {running && destination !== "new-thread" && <p className="mt-1 text-[12px] text-muted">A run is in progress. You can move it when the run finishes.</p>}
+      {running && destination !== "new-thread" && <p className="mt-1 text-[12px] text-muted">{t("bots.routines.moveRunningBlocked")}</p>}
       {error && errorAt === "card" && <p role="alert" id="routine-error" className="mt-2 break-words text-[13px] text-danger">{error}</p>}
       {confirmBack && <div ref={confirmBox} className="mt-2.5 border-t border-line pt-2.5">
-        <p className="text-[13px]">Move it back to {bot.name}’s chat? Its old conversation stays open.</p>
+        <p className="text-[13px]">{t("bots.routines.moveBackConfirm", { bot: bot.name })}</p>
         <div className="mt-2 flex flex-wrap gap-2">
-          <Pill variant="soft" disabled={pending === "back" || running} onClick={moveBack}>{pending === "back" ? "Moving…" : "Move it back"}</Pill>
-          <Pill variant="soft" disabled={pending === "back"} onClick={() => { setConfirmBack(false); backAction.current?.focus(); }}>Keep it here</Pill>
+          <Pill variant="soft" disabled={pending === "back" || running} onClick={moveBack}>{pending === "back" ? t("bots.details.moving") : t("bots.routines.moveBackAction")}</Pill>
+          <Pill variant="soft" disabled={pending === "back"} onClick={() => { setConfirmBack(false); backAction.current?.focus(); }}>{t("bots.routines.keepItHere")}</Pill>
         </div>
       </div>}
       {modes && destination !== "new-thread" && <>
         <div className="mt-2.5 flex items-center gap-3 border-t border-line pt-2.5">
-          <span className="flex-1" id="routine-fresh-label">Start fresh each run</span>
+          <span className="flex-1" id="routine-fresh-label">{t("bots.routines.startFreshEachRun")}</span>
           <Switch labelledBy="routine-fresh-label" describedBy="routine-fresh-note" busy={pending === "fresh"} disabled={!!pending || savingEdit} checked={mode === "fresh_session"} onChange={(on) => void action("fresh", async () => {
             await changeRoutineFreshSession(task, bot, on);
-            announce(on ? "Each run now starts a fresh session." : "Each run now continues the conversation.");
+            announce(on ? t("bots.routines.freshOnAnnouncement") : t("bots.routines.freshOffAnnouncement"));
           })} />
         </div>
         <p id="routine-fresh-note" className="mt-1 text-[12px] leading-relaxed text-muted">{freshNote}</p>
@@ -664,10 +680,10 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
     <RoutineProgress bot={bot} task={task} fresh={mode === "fresh_session"} ambiguous={ambiguous} announce={announce} />
     {showAdvanced && (
       <DetailsSection
-        title="Advanced"
+        title={t("settings.appearance.advanced")}
         action={editor === "advanced" ? undefined : (
-          <button ref={advancedAction} type="button" aria-label="Edit advanced options" onClick={() => openEditor("advanced")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11">
-            <Pencil size={12} aria-hidden="true" /> Edit
+          <button ref={advancedAction} type="button" aria-label={t("bots.routines.editAdvancedAria")} onClick={() => openEditor("advanced")} className="flex min-h-9 items-center gap-1 text-fg hover:underline max-sm:min-h-11">
+            <Pencil size={12} aria-hidden="true" /> {t("common.edit")}
           </button>
         )}
       >
@@ -687,21 +703,21 @@ export function RoutineDetail({ bot, task, onBack, onEdit, leaveRef }: { bot: Bo
               const currentAdvanced = routineAdvancedOf(task);
               const parts: string[] = [];
               if (currentAdvanced.fallbackModels.length > 0) {
-                parts.push(`${currentAdvanced.fallbackModels.length} fallback model${currentAdvanced.fallbackModels.length === 1 ? "" : "s"}`);
+                parts.push(t("bots.routines.fallbackModelsCount", { count: currentAdvanced.fallbackModels.length }));
               }
               if (currentAdvanced.gateScript) {
-                parts.push(`Gate script (${currentAdvanced.gateTimeoutSeconds}s timeout)`);
+                parts.push(t("bots.routines.gateScriptSummary", { seconds: currentAdvanced.gateTimeoutSeconds }));
               }
-              return parts.length > 0 ? parts.join(" · ") : "No fallback models or gate script configured.";
+              return parts.length > 0 ? parts.join(" · ") : t("bots.routines.noAdvancedConfigured");
             })()}
           </div>
         )}
       </DetailsSection>
     )}
-    <DetailsSection title="Notifications"><RoutineNotifications bot={bot} task={task} /></DetailsSection>
+    <DetailsSection title={t("bots.details.notificationsTitle")}><RoutineNotifications bot={bot} task={task} /></DetailsSection>
     {task.schedule.type === "webhook" && <WebhookDetails task={task} />}
     <RoutineHistory task={task} timezone={timezone} bot={bot} local={local} headingRef={historyHeading} />
-    {confirm ? <div className="flex flex-wrap items-center gap-2"><span className="flex-1 text-[13px]">Delete this routine?</span><Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => setConfirm(false)}>Cancel</Pill><Pill variant="danger" disabled={!!pending || savingEdit} onClick={() => void action("delete", async () => { await removeRoutine(task); onBack(); })}>{pending === "delete" ? "Deleting…" : "Delete"}</Pill></div> : <button disabled={!!pending || savingEdit} onClick={() => setConfirm(true)} className="flex min-h-10 items-center gap-2 px-1 text-[13px] text-danger hover:underline disabled:opacity-40"><Trash2 size={13} /> Delete routine</button>}
+    {confirm ? <div className="flex flex-wrap items-center gap-2"><span className="flex-1 text-[13px]">{t("bots.routines.deleteConfirm")}</span><Pill variant="soft" disabled={!!pending || savingEdit} onClick={() => setConfirm(false)}>{t("common.cancel")}</Pill><Pill variant="danger" disabled={!!pending || savingEdit} onClick={() => void action("delete", async () => { await removeRoutine(task); onBack(); })}>{pending === "delete" ? t("bots.routines.deleting") : t("common.delete")}</Pill></div> : <button disabled={!!pending || savingEdit} onClick={() => setConfirm(true)} className="flex min-h-10 items-center gap-2 px-1 text-[13px] text-danger hover:underline disabled:opacity-40"><Trash2 size={13} /> {t("bots.routines.deleteButton")}</button>}
   </div>;
 }
 
@@ -735,6 +751,7 @@ function progressKb(bytes: number): string {
  * is nothing to say: no note, no fresh-session promise, no section.
  */
 function RoutineProgress({ bot, task, fresh, ambiguous, announce }: { bot: Bot; task: ScheduledTask; fresh: boolean; ambiguous: boolean; announce: (text: string) => void }) {
+  const t = useT();
   const machines = useApp((s) => s.machines);
   const timezone = displayTimezone(useApp((s) => s.settings?.timezone ?? ""));
   const local = isLocalBot(bot, machines);
@@ -802,7 +819,7 @@ function RoutineProgress({ bot, task, fresh, ambiguous, announce }: { bot: Bot; 
         setLoading(false); setFailed(false);
         setNote(null); setCleared(true); setConfirming(false); setClearError(null); setExpanded(false);
         heading.current?.focus();
-        announce("Progress note cleared.");
+        announce(t("bots.routines.progressCleared"));
       } else if (result.code === "conflict") {
         // Reload the newer note so the next confirmation clears what the user has just reviewed.
         setRevision((r) => r + 1); setClearError("conflict");
@@ -821,64 +838,65 @@ function RoutineProgress({ bot, task, fresh, ambiguous, announce }: { bot: Bot; 
   if (!remote && !saved && !failed && !cleared && !fresh) return null;
 
   const refresh = local && !remote && (
-    <button type="button" onClick={() => setRevision((r) => r + 1)} aria-label="Refresh progress note" disabled={loading}
+    <button type="button" onClick={() => setRevision((r) => r + 1)} aria-label={t("bots.routines.progressRefreshAria")} disabled={loading}
       className="grid min-h-10 min-w-10 place-items-center rounded-full text-muted hover:text-fg disabled:opacity-40 max-sm:min-h-11">
       <RefreshCw size={13} className={loading ? "animate-spin" : undefined} />
     </button>
   );
-  const size = saved?.status === "ok" && saved.bytes / saved.maxBytes >= 0.9 ? <span className="ml-2">{progressKb(saved.bytes)} of {progressKb(saved.maxBytes)} KB</span> : null;
+  const size = saved?.status === "ok" && saved.bytes / saved.maxBytes >= 0.9 ? <span className="ml-2">{t("bots.routines.progressSizeOf", { used: progressKb(saved.bytes), max: progressKb(saved.maxBytes) })}</span> : null;
 
   return <div className="mb-5">
     <div className="mb-1.5 flex items-center px-1 text-[12.5px] text-muted">
-      <h3 ref={heading} tabIndex={-1} className="min-w-0 font-normal outline-none">Progress note</h3>
+      <h3 ref={heading} tabIndex={-1} className="min-w-0 font-normal outline-none">{t("bots.routines.progressTitle")}</h3>
       <span className="ml-auto">{refresh}</span>
     </div>
     <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]" aria-busy={(loading && !!saved) || undefined}>
-      <p className="text-[12px] leading-relaxed text-muted">Where this routine left off and what's next.</p>
+      <p className="text-[12px] leading-relaxed text-muted">{t("bots.routines.progressSubtitle")}</p>
       {remote
-        ? <p className="mt-1">The progress note is on the Bot's machine and isn't available here.</p>
+        ? <p className="mt-1">{t("bots.routines.progressRemote")}</p>
         : loading && !saved && !failed
-          ? <p className="mt-1 text-muted">Loading progress note…</p>
+          ? <p className="mt-1 text-muted">{t("bots.routines.progressLoading")}</p>
           : null}
       {failed && <>
-        <p role="alert" className="mt-1 break-words text-danger">{saved ? "Couldn't refresh the progress note. Showing the last loaded note." : "Couldn't load the progress note."}</p>
-        <button type="button" onClick={() => setRevision((r) => r + 1)} disabled={loading} className="mt-1 flex min-h-10 items-center text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">Retry</button>
+        <p role="alert" className="mt-1 break-words text-danger">{saved ? t("bots.routines.progressRefreshError") : t("bots.routines.progressLoadError")}</p>
+        <button type="button" onClick={() => setRevision((r) => r + 1)} disabled={loading} className="mt-1 flex min-h-10 items-center text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{t("common.retry")}</button>
       </>}
       {!remote && saved && <>
-        {saved.updatedAt && <p className="mt-1 text-[12px] text-muted">Updated {routineDate(saved.updatedAt, timezone)}{size}</p>}
+        {saved.updatedAt && <p className="mt-1 text-[12px] text-muted">{t("bots.routines.progressUpdated", { when: routineDate(saved.updatedAt, timezone) })}{size}</p>}
         {saved.status === "too_large"
           ? <>
-            <p className="mt-1 break-words">This progress note is over the 8 KB limit and can't be read. Ask the Bot to shorten or clear it.</p>
-            <p className="mt-1 text-[12px] text-muted">It is {progressKb(saved.bytes)} KB.</p>
+            <p className="mt-1 break-words">{t("bots.routines.progressTooLarge")}</p>
+            <p className="mt-1 text-[12px] text-muted">{t("bots.routines.progressSize", { size: progressKb(saved.bytes) })}</p>
           </>
           : saved.progress !== null && <div className="md mt-1 min-w-0 max-w-full [overflow-wrap:anywhere] text-[13px] leading-[19px]">
             <RichMarkdown sortableTables={false}>{longProgress(saved.progress) && !expanded ? progressPreview(saved.progress) : saved.progress}</RichMarkdown>
           </div>}
-        {saved.status === "ok" && saved.progress !== null && longProgress(saved.progress) && <button type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} className="mt-1 flex min-h-10 items-center text-[13px] text-fg hover:underline max-sm:min-h-11">{expanded ? "Show less" : "Show more"}</button>}
+        {saved.status === "ok" && saved.progress !== null && longProgress(saved.progress) && <button type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} className="mt-1 flex min-h-10 items-center text-[13px] text-fg hover:underline max-sm:min-h-11">{expanded ? t("bots.routines.showLess") : t("bots.routines.showMore")}</button>}
       </>}
-      {!remote && !saved && !failed && fresh && !loading && <p className="mt-1">No progress note yet. The routine can save one between runs.</p>}
-      {!remote && !saved && !failed && cleared && !fresh && !loading && <p className="mt-1 text-muted">Progress note cleared.</p>}
+      {!remote && !saved && !failed && fresh && !loading && <p className="mt-1">{t("bots.routines.progressEmpty")}</p>}
+      {!remote && !saved && !failed && cleared && !fresh && !loading && <p className="mt-1 text-muted">{t("bots.routines.progressCleared")}</p>}
       {!remote && saved && !confirming && <div className="mt-2 border-t border-line pt-2">
-        <button ref={clearAction} type="button" disabled={running || clearing} onClick={() => { setClearError(null); setConfirming(true); }} className="flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">Clear progress note</button>
-        {running && <p className="mt-1 text-[12px] text-muted">A run is in progress. You can clear the note when it finishes.</p>}
+        <button ref={clearAction} type="button" disabled={running || clearing} onClick={() => { setClearError(null); setConfirming(true); }} className="flex min-h-10 items-center text-[13px] text-fg hover:underline disabled:text-muted disabled:hover:no-underline max-sm:min-h-11">{t("bots.routines.progressClearButton")}</button>
+        {running && <p className="mt-1 text-[12px] text-muted">{t("bots.routines.progressClearRunning")}</p>}
       </div>}
       {!remote && confirming && <div ref={confirmBox} role="group" aria-labelledby={questionId} className="mt-2 rounded-xl border border-line px-3 py-2">
-        <p id={questionId}>Clear this progress note? The next run won't have this note to refer to.</p>
-        {clearError === "failed" && <p role="alert" className="mt-1 text-[12px] text-danger">Couldn't clear the progress note.</p>}
-        {clearError === "conflict" && <p role="alert" className="mt-1 text-[12px] text-danger">A newer progress note was saved. Review it before clearing.</p>}
-        {clearError === "running" && <p role="alert" className="mt-1 text-[12px] text-danger">A run is in progress. You can clear the note when it finishes.</p>}
-        {clearError === "remote" && <p role="alert" className="mt-1 text-[12px] text-danger">The progress note is on the Bot's machine and isn't available here.</p>}
+        <p id={questionId}>{t("bots.routines.progressClearConfirm")}</p>
+        {clearError === "failed" && <p role="alert" className="mt-1 text-[12px] text-danger">{t("bots.routines.progressClearError")}</p>}
+        {clearError === "conflict" && <p role="alert" className="mt-1 text-[12px] text-danger">{t("bots.routines.progressClearConflict")}</p>}
+        {clearError === "running" && <p role="alert" className="mt-1 text-[12px] text-danger">{t("bots.routines.progressClearRunning")}</p>}
+        {clearError === "remote" && <p role="alert" className="mt-1 text-[12px] text-danger">{t("bots.routines.progressRemote")}</p>}
         <div className="mt-2 flex flex-wrap gap-2">
-          <Pill variant="soft" className="max-sm:min-h-11" disabled={clearing} onClick={() => { refocusClear.current = true; setConfirming(false); setClearError(null); }}>Cancel</Pill>
-          <Pill variant="soft" className="max-sm:min-h-11" disabled={clearing || running} onClick={() => void clear(saved?.updatedAt ?? null)}>{clearing ? "Clearing…" : clearError === "failed" ? "Retry" : "Clear note"}</Pill>
+          <Pill variant="soft" className="max-sm:min-h-11" disabled={clearing} onClick={() => { refocusClear.current = true; setConfirming(false); setClearError(null); }}>{t("common.cancel")}</Pill>
+          <Pill variant="soft" className="max-sm:min-h-11" disabled={clearing || running} onClick={() => void clear(saved?.updatedAt ?? null)}>{clearing ? t("bots.routines.progressClearing") : clearError === "failed" ? t("common.retry") : t("bots.routines.progressClearAction")}</Pill>
         </div>
-        {running && <p className="mt-1 text-[12px] text-muted">A run is in progress. You can clear the note when it finishes.</p>}
+        {running && <p className="mt-1 text-[12px] text-muted">{t("bots.routines.progressClearRunning")}</p>}
       </div>}
     </div>
   </div>;
 }
 
 function RoutineNotifications({ bot, task }: { bot: Bot; task: ScheduledTask }) {
+  const t = useT();
   const records = useApp((s) => s.routineAlerts);
   const [device, setDevice] = useState<PushDeviceStatus | null>(null);
   const [pending, setPending] = useState<"finished" | "failed" | "waiting" | null>(null);
@@ -892,48 +910,62 @@ function RoutineNotifications({ bot, task }: { bot: Bot; task: ScheduledTask }) 
     busy.current = true;
     setPending(kind); setError("");
     try { await updateRoutineAlerts(task.id, { alerts: { [kind]: on } }); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn’t save this notification"); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : t("bots.routines.notificationSaveError")); }
     finally { busy.current = false; setPending(null); }
   };
   const blocked = !!device && device.permission !== "granted";
   const noPush = !!device && device.supported && device.secure && device.permission === "granted" && !device.subscribed;
   const rows = [
-    ["finished", "Finished", "The run completed."],
-    ["failed", "Failed", "The run ended in an error."],
-    ["waiting", "Needs attention", "The run is waiting for you."],
+    ["finished", t("push.routine.finished"), t("bots.routines.notifyFinishedHint")],
+    ["failed", t("bots.routines.statusFailed"), t("bots.routines.notifyFailedHint")],
+    ["waiting", t("bots.routines.statusNeedsAttention"), t("bots.routines.notifyWaitingHint")],
   ] as const;
   return <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px]">
     <p className="text-muted">{place === "chat"
-      ? "Its runs happen in the main chat and follow the Bot’s Notifications switch. These choices refine them for this routine."
-      : place === "new" ? "Each run starts a new thread, away from this chat. Choose what this routine tells you." : "Its runs happen in their own conversation, away from this chat. Choose what this routine tells you."}</p>
+      ? t("bots.routines.notifyChatIntro")
+      : place === "new" ? t("bots.routines.notifyNewIntro") : t("bots.routines.notifyOwnIntro")}</p>
     <div className="mt-1">
       {rows.map(([kind, label, hint]) => <div key={kind} className="flex min-h-11 items-center gap-3 border-t border-line py-2 first:border-0">
         <span className="min-w-0 flex-1"><span className="block">{label}</span><span className="block text-[12px] text-muted">{hint}</span></span>
-        <Switch checked={alerts[kind]} disabled={!!pending || bot.notifications === false} busy={pending === kind} onChange={(on) => void toggle(kind, on)} label={`Routine notifications: ${label}`} />
+        <Switch checked={alerts[kind]} disabled={!!pending || bot.notifications === false} busy={pending === kind} onChange={(on) => void toggle(kind, on)} label={t("bots.routines.notifySwitchAria", { label })} />
       </div>)}
     </div>
     {error && <p role="alert" className="mt-1 break-words text-[12px] text-danger">{error}</p>}
     {bot.notifications === false
-      ? <p role="status" className="mt-1 text-muted">Notifications are off for this Bot. Turn them on above to use these choices.</p>
+      ? <p role="status" className="mt-1 text-muted">{t("bots.routines.notifyBotOff")}</p>
       : blocked
-        ? <p role="status" className="mt-1 text-muted">This device can’t show notifications.</p>
+        ? <p role="status" className="mt-1 text-muted">{t("bots.routines.notifyDeviceBlocked")}</p>
         : noPush
-          ? <p role="status" className="mt-1 text-muted">Push is off on this device. An open tab can still show these notices.</p>
-          : !anyAlert(alerts) && <p role="status" className="mt-1 text-muted">Muted. This routine’s runs stay silent.</p>}
-    {(blocked || noPush) && <button type="button" onClick={() => { useApp.setState({ settingsPane: "notifications" }); openDialog("settings"); }} className="mt-1 flex min-h-10 items-center text-fg hover:underline max-sm:min-h-11">Open device notification settings</button>}
+          ? <p role="status" className="mt-1 text-muted">{t("bots.routines.notifyDeviceNoPush")}</p>
+          : !anyAlert(alerts) && <p role="status" className="mt-1 text-muted">{t("bots.routines.notifyMuted")}</p>}
+    {(blocked || noPush) && <button type="button" onClick={() => { useApp.setState({ settingsPane: "notifications" }); openDialog("settings"); }} className="mt-1 flex min-h-10 items-center text-fg hover:underline max-sm:min-h-11">{t("bots.routines.notifyOpenSettings")}</button>}
   </div>;
 }
 
+function historyStatusLabel(status: string, t: TranslateFn): string {
+  switch (status) {
+    case "completed": return t("common.completed");
+    case "failed": return t("common.failed");
+    case "waiting": return t("common.waiting");
+    case "cancelled": return t("common.cancelled");
+    case "stopped": return t("common.stopped");
+    case "running": return t("bots.routines.statusRunning");
+    case "passed": return t("bots.routines.statusPassed");
+    default: return status.replaceAll("_", " ");
+  }
+}
+
 function RoutineHistory({ task, timezone, bot, local, headingRef }: { task: ScheduledTask; timezone: string; bot: Bot; local: boolean; headingRef?: React.Ref<HTMLDivElement> }) {
+  const t = useT();
   const [result, setResult] = useState<Awaited<ReturnType<typeof routineHistory>> | null>(null);
   const [error, setError] = useState(""); const [revision, refresh] = useState(0);
   useEffect(() => {
     // This gateway's history only covers this machine's T3; another machine's routine is not asked here.
     if (!local) { setResult(null); setError(""); return; }
     const controller = new AbortController(); setError("");
-    routineHistory(task.id, controller.signal).then(setResult).catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Couldn't read history"); });
+    routineHistory(task.id, controller.signal).then(setResult).catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : t("bots.routines.historyReadError")); });
     return () => controller.abort();
-  }, [task.id, task.lastRunAt, task.lastRunStatus, task.runCount, revision, local]);
+  }, [task.id, task.lastRunAt, task.lastRunStatus, task.runCount, revision, local, t]);
   // Opening the history also proves the newest run for the list's attention state, with the gateway's own count.
   useEffect(() => {
     if (!result || !local) return;
@@ -948,23 +980,24 @@ function RoutineHistory({ task, timezone, bot, local, headingRef }: { task: Sche
       return newer ? { routineRuns: { ...state.routineRuns, [task.id]: next } } : {};
     });
   }, [result, task.id, local]);
-  return <DetailsSection title="History" headingRef={headingRef} headingTabIndex={-1} action={local ? <button className="min-h-9 hover:text-fg" onClick={() => refresh((r) => r + 1)}>Refresh</button> : undefined}>
+  return <DetailsSection title={t("bots.routines.historyTitle")} headingRef={headingRef} headingTabIndex={-1} action={local ? <button className="min-h-9 hover:text-fg" onClick={() => refresh((r) => r + 1)}>{t("common.refresh")}</button> : undefined}>
     <div className="rounded-2xl bg-card px-3.5 py-3 text-[13px] text-muted">
-      {!local ? <p>History is only available on this routine’s machine.</p> : error ? <p role="status">{error}</p> : !result ? <p role="status">Loading…</p> : <>
-        {!result.observing && <p role="status" className="mb-2">History is unavailable. Try again.</p>}
-        {!result.rows.length && <p>No history yet.</p>}
-        {result.rows.map((row) => <div key={row.id} className="border-b border-line py-2 last:border-0"><span className="capitalize text-fg">{row.status.replaceAll("_", " ")}</span><div className="mt-1 text-[12px]">{routineDate(row.at, timezone)}</div>{row.threadId && row.runId && <button className="mt-1 min-h-10 text-fg hover:underline max-sm:min-h-11" onClick={() => { if (row.threadId) selectThread(bot, row.threadId); }}>Open conversation</button>}</div>)}
-        {result.incomplete && <p className="mt-2 text-[12px]">Some history may be missing.</p>}
+      {!local ? <p>{t("bots.routines.historyRemote")}</p> : error ? <p role="status">{error}</p> : !result ? <p role="status">{t("common.loading")}</p> : <>
+        {!result.observing && <p role="status" className="mb-2">{t("bots.routines.historyUnavailable")}</p>}
+        {!result.rows.length && <p>{t("bots.routines.historyEmpty")}</p>}
+        {result.rows.map((row) => <div key={row.id} className="border-b border-line py-2 last:border-0"><span className="capitalize text-fg">{historyStatusLabel(row.status, t)}</span><div className="mt-1 text-[12px]">{routineDate(row.at, timezone)}</div>{row.threadId && row.runId && <button className="mt-1 min-h-10 text-fg hover:underline max-sm:min-h-11" onClick={() => { if (row.threadId) selectThread(bot, row.threadId); }}>{t("bots.routines.openConversation")}</button>}</div>)}
+        {result.incomplete && <p className="mt-2 text-[12px]">{t("bots.routines.historyIncomplete")}</p>}
       </>}
     </div>
   </DetailsSection>;
 }
 
 function WebhookDetails({ task }: { task: ScheduledTask }) {
+  const t = useT();
   const [error, setError] = useState("");
-  return <DetailsSection title="Webhook URL"><div className="space-y-3 rounded-2xl bg-card px-3.5 py-3 text-[13px]">
-    <p className="text-muted">The address an outside service sends its request to. Each request runs this routine once. It is the "POST to" field.</p>
-    <Pill variant="soft" onClick={() => void copyWebhookUrl(task).then(() => toast("Copied")).catch(() => setError("Couldn't load the webhook URL and key"))}>Copy</Pill>
+  return <DetailsSection title={t("bots.routines.webhookTitle")}><div className="space-y-3 rounded-2xl bg-card px-3.5 py-3 text-[13px]">
+    <p className="text-muted">{t("bots.routines.webhookDesc")}</p>
+    <Pill variant="soft" onClick={() => void copyWebhookUrl(task).then(() => toast(t("common.copied"))).catch(() => setError(t("bots.routines.webhookCopyError")))}>{t("common.copy")}</Pill>
     {error && <p role="alert" className="text-muted">{error}</p>}
   </div></DetailsSection>;
 }

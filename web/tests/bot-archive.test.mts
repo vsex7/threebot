@@ -18,12 +18,12 @@ const src = fileURLToPath(new URL('../src/', import.meta.url));
 const bundle = await buildOnce({ configFile: false, logLevel: 'silent', define: { 'process.env.NODE_ENV': '"development"' }, plugins: [{
   name: 'archive-test',
   resolveId: id => id.endsWith('virtual:archive-test') ? '\0archive-test' : undefined,
-  load: id => id === '\0archive-test' ? `export { createElement, act } from 'react'; export { createRoot } from 'react-dom/client'; export { BotImportPreview, BotExportDialog } from ${JSON.stringify(join(src, 'components/BotArchive.tsx'))}; export { NewBotDialog } from ${JSON.stringify(join(src, 'components/NewBotDialog.tsx'))};` : undefined,
+  load: id => id === '\0archive-test' ? `export { createElement, act } from 'react'; export { createRoot } from 'react-dom/client'; export { BotImportPreview, BotExportDialog } from ${JSON.stringify(join(src, 'components/BotArchive.tsx'))}; export { NewBotDialog } from ${JSON.stringify(join(src, 'components/NewBotDialog.tsx'))}; export { I18nProvider } from ${JSON.stringify(join(src, 'i18n/index.tsx'))}; export { default as zhCnCatalog } from ${JSON.stringify(fileURLToPath(new URL('../../shared/i18n/locales/zh-CN.mts', import.meta.url)))};` : undefined,
 }], ssr: { noExternal: true }, build: { ssr: 'virtual:archive-test', write: false } });
 const directory = await mkdtemp(join(tmpdir(), 'bot-archive-dom-'));
 const bundleFile = join(directory, 'bundle.mjs');
 await writeFile(bundleFile, entryChunk(bundle).code);
-const { createElement: h, act, createRoot, BotImportPreview, BotExportDialog, NewBotDialog } = await import(pathToFileURL(bundleFile).href);
+const { createElement: h, act, createRoot, BotImportPreview, BotExportDialog, NewBotDialog, I18nProvider, zhCnCatalog } = await import(pathToFileURL(bundleFile).href);
 after(async () => { for (const channel of channels) { channel.port1.close(); channel.port2.close(); } await window.happyDOM.close(); await rm(directory, { recursive: true }); });
 const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
 const button = (name: string) => { const found = buttons().find(b => b.textContent?.trim() === name); assert.ok(found, name); return found; };
@@ -91,5 +91,27 @@ test('full ZIP import is visible on the creation screen without opening More opt
     assert.equal(document.querySelectorAll('#new-bot-more-panel').length, 0);
     await act(async () => button('Import Bot…').click());
     assert.ok(button('Choose ZIP'));
+  } finally { await act(async () => root.unmount()); }
+});
+
+test('renders BotExportDialog and BotImportPreview in zh-CN when locale is zh-CN', async () => {
+  const root = createRoot(document.body);
+  const loaders = { 'zh-CN': async () => zhCnCatalog };
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 0)); });
+  try {
+    await act(async () => root.render(h(I18nProvider, { initialLocale: 'zh-CN', loaders, persist: false, syncDocument: false },
+      h(BotExportDialog, { bot: { name: 'Alpha', slug: 'alpha' }, onClose: () => {} }))));
+    await flush();
+    assert.match(document.body.textContent ?? '', /导出 Alpha/u);
+    assert.ok(button('检查导出内容'));
+    assert.ok(button('下载 ZIP'));
+    assert.ok(button('取消'));
+
+    await act(async () => root.render(h(I18nProvider, { initialLocale: 'zh-CN', loaders, persist: false, syncDocument: false },
+      h(BotImportPreview, { onClose: () => {}, onImported: () => {} }))));
+    await flush();
+    assert.match(document.body.textContent ?? '', /从 ZIP 导入 Bot/u);
+    assert.ok(button('选择 ZIP'));
+    assert.match(document.body.textContent ?? '', /未选择文件/u);
   } finally { await act(async () => root.unmount()); }
 });
